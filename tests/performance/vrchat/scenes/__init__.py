@@ -1,0 +1,1 @@
+"""Procedural benchmark scene fixtures."""
