@@ -100,6 +100,7 @@
 #include "NOD_eval_log.hh"
 
 #include "RE_engine.h"
+#include "RE_pipeline.h"
 
 #include "RNA_access.hh"
 
@@ -383,6 +384,9 @@ static void scene_free_markers(Scene *scene, bool do_id_user)
 static void scene_free_data(ID *id)
 {
   Scene *scene = id_cast<Scene *>(id);
+  if (!(id->tag & ID_TAG_COPIED_ON_EVAL)) {
+    RE_InvalidatePipelineDepsgraphs(nullptr, scene);
+  }
   const bool do_id_user = false;
 
   seq::editing_free(scene, do_id_user);

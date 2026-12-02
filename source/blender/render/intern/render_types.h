@@ -180,6 +180,9 @@ struct Render : public BaseRender {
   struct Depsgraph *pipeline_depsgraph = nullptr;
   Scene *pipeline_scene_eval = nullptr;
 
+  /* The still-render pipeline may reuse one evaluated engine graph between calls. */
+  bool reuse_still_engine_depsgraph = false;
+
   /* Compositor.
    * NOTE: Use bare pointer instead of smart pointer because the it is a fully opaque type. */
   render::Compositor *compositor = nullptr;
@@ -202,6 +205,9 @@ struct Render : public BaseRender {
   Vector<MovieWriter *> movie_writers;
   char viewname[MAX_NAME] = "";
 };
+
+Depsgraph *render_still_engine_depsgraph_take(Render &re, const ViewLayer *view_layer);
+void render_still_engine_depsgraph_store(Render &re, Depsgraph *graph);
 
 struct RenderDisplay {
   ~RenderDisplay();

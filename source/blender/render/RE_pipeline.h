@@ -200,6 +200,12 @@ void RE_FreeViewRender(struct ViewRender *view_render);
  */
 void RE_FreeAllRender();
 
+/** Drop idle render pipeline and engine graphs before a Main, scene or view layer is invalidated.
+ * Null arguments are wildcards. */
+void RE_InvalidatePipelineDepsgraphs(const struct Main *bmain,
+                                     const struct Scene *scene = nullptr,
+                                     const struct ViewLayer *view_layer = nullptr);
+
 /**
  * On file load, free all interactive compositor renders.
  */

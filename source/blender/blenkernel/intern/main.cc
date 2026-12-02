@@ -42,6 +42,8 @@
 #include "IMB_imbuf.hh"
 #include "IMB_imbuf_types.hh"
 
+#include "RE_pipeline.h"
+
 namespace blender {
 
 using namespace blender::bke;
@@ -104,6 +106,7 @@ void BKE_main_init_from_reference(Main &bmain, const Main &reference)
 void BKE_main_clear(Main &bmain)
 {
   /* Also call when reading a file, erase all, etc */
+  RE_InvalidatePipelineDepsgraphs(&bmain);
 
   /* Since we are removing whole main, no need to bother 'properly' (and slowly) removing each ID
    * from it. */

@@ -14,6 +14,8 @@
 #include <cstring>
 #include <forward_list>
 #include <memory>
+#include <mutex>
+#include <utility>
 
 #include "DNA_anim_types.h"
 #include "DNA_defs.h"
@@ -31,6 +33,7 @@
 #include "BLI_listbase.h"
 #include "BLI_map.hh"
 #include "BLI_mutex.hh"
+#include "BLI_path_utils.hh"
 #include "BLI_rect.h"
 #include "BLI_set.hh"
 #include "BLI_string_utf8.h"
@@ -84,8 +87,10 @@
 #include "SEQ_relations.hh"
 #include "SEQ_render.hh"
 
+#include "DRW_engine.hh"
 #include "GPU_capabilities.hh"
 #include "GPU_context.hh"
+#include "GPU_framebuffer.hh"
 #include "WM_api.hh"
 
 #ifdef WITH_FREESTYLE
@@ -145,6 +150,192 @@ static struct {
    */
   Map<const void *, Render *> interactive_compositor_renders;
 } RenderGlobal;
+
+static bool pipeline_depsgraph_reuse_enabled()
+{
+  static const bool enabled = [] {
+    const char *value = BLI_getenv("BLENDER_VRCHAT_OPT_PIPELINE_DEPSGRAPH_REUSE");
+    return value && std::strcmp(value, "1") == 0;
+  }();
+  return enabled;
+}
+
+struct IdleRenderGraph {
+  Render *owner = nullptr;
+  Depsgraph *graph = nullptr;
+  bool dirty = false;
+};
+
+/* Idle graphs are owned by the cache. The active pipeline graph is owned by the render. */
+static std::mutex idle_render_graphs_mutex;
+static Vector<IdleRenderGraph> idle_pipeline_graphs;
+/* A full engine graph can be large. Keep only the last still render's graph. */
+static IdleRenderGraph idle_engine_graph;
+
+static bool render_graph_matches(const Depsgraph *graph,
+                                 const Main *bmain,
+                                 const Scene *scene,
+                                 const ViewLayer *view_layer)
+{
+  return (!bmain || DEG_get_bmain(graph) == bmain) &&
+         (!scene || DEG_get_input_scene(graph) == scene) &&
+         (!view_layer || DEG_get_input_view_layer(graph) == view_layer);
+}
+
+static void render_still_engine_depsgraph_free(Depsgraph *graph)
+{
+  if (!graph) {
+    return;
+  }
+  /* Evaluated geometry may own GPU buffers. Use the current context or the shared draw context. */
+  const bool active_context = GPU_context_active_get() != nullptr;
+  const bool enabled_context = !active_context && DRW_gpu_context_try_enable();
+  if (active_context) {
+    GPU_render_begin();
+  }
+  DEG_graph_free(graph);
+  if (active_context) {
+    GPU_render_end();
+  }
+  if (enabled_context) {
+    DRW_gpu_context_disable();
+  }
+}
+
+Depsgraph *render_still_engine_depsgraph_take(Render &re, const ViewLayer *view_layer)
+{
+  BLI_assert(BLI_thread_is_main());
+  IdleRenderGraph cached;
+  {
+    std::scoped_lock lock(idle_render_graphs_mutex);
+    if (idle_engine_graph.owner == &re || idle_engine_graph.dirty) {
+      cached = std::exchange(idle_engine_graph, IdleRenderGraph{});
+    }
+  }
+  if (cached.graph && !cached.dirty &&
+      render_graph_matches(cached.graph, re.main, re.scene, view_layer))
+  {
+    return cached.graph;
+  }
+  render_still_engine_depsgraph_free(cached.graph);
+  return nullptr;
+}
+
+void render_still_engine_depsgraph_store(Render &re, Depsgraph *graph)
+{
+  BLI_assert(BLI_thread_is_main());
+  Depsgraph *previous;
+  {
+    std::scoped_lock lock(idle_render_graphs_mutex);
+    previous = idle_engine_graph.graph;
+    idle_engine_graph = {&re, graph};
+  }
+  render_still_engine_depsgraph_free(previous);
+}
+
+/* Called under the cache mutex. Worker threads cannot unregister idle graphs while the main
+ * thread may be iterating the depsgraph registry. */
+static Depsgraph *idle_render_graph_evict(IdleRenderGraph &cached, const bool destroy_owner)
+{
+  if (!BLI_thread_is_main()) {
+    cached.dirty = true;
+    if (destroy_owner) {
+      cached.owner = nullptr;
+    }
+    return nullptr;
+  }
+  return std::exchange(cached, IdleRenderGraph{}).graph;
+}
+
+static Depsgraph *render_pipeline_depsgraph_take(Render *re, const bool reuse)
+{
+  if (!pipeline_depsgraph_reuse_enabled()) {
+    return nullptr;
+  }
+  Depsgraph *graph = nullptr;
+  Vector<Depsgraph *> stale_graphs;
+  {
+    std::scoped_lock lock(idle_render_graphs_mutex);
+    for (int64_t i = idle_pipeline_graphs.size(); i-- > 0;) {
+      IdleRenderGraph &cached = idle_pipeline_graphs[i];
+      if (cached.owner != re && !cached.dirty) {
+        continue;
+      }
+      const bool use_cached = reuse && cached.owner == re && !cached.dirty;
+      if (Depsgraph *owned = idle_render_graph_evict(cached, false)) {
+        idle_pipeline_graphs.remove_and_reorder(i);
+        if (use_cached) {
+          graph = owned;
+        }
+        else {
+          stale_graphs.append(owned);
+        }
+      }
+    }
+  }
+  for (Depsgraph *stale : stale_graphs) {
+    DEG_graph_free(stale);
+  }
+  return graph;
+}
+
+static void render_pipeline_depsgraph_free(Render *re)
+{
+  if (re->pipeline_depsgraph) {
+    DEG_graph_free(re->pipeline_depsgraph);
+    re->pipeline_depsgraph = nullptr;
+  }
+  re->pipeline_scene_eval = nullptr;
+}
+
+static void idle_render_graphs_invalidate(const Render *owner,
+                                          const Main *bmain,
+                                          const Scene *scene,
+                                          const ViewLayer *view_layer,
+                                          const bool destroy_owner = false)
+{
+  if (!pipeline_depsgraph_reuse_enabled()) {
+    return;
+  }
+
+  Vector<Depsgraph *> stale_graphs;
+  Depsgraph *stale_engine_graph = nullptr;
+  {
+    std::scoped_lock lock(idle_render_graphs_mutex);
+    if (idle_engine_graph.graph &&
+        (idle_engine_graph.dirty ||
+         ((!owner || idle_engine_graph.owner == owner) &&
+          render_graph_matches(idle_engine_graph.graph, bmain, scene, view_layer))))
+    {
+      stale_engine_graph = idle_render_graph_evict(
+          idle_engine_graph, destroy_owner && idle_engine_graph.owner == owner);
+    }
+    for (int64_t i = idle_pipeline_graphs.size(); i-- > 0;) {
+      IdleRenderGraph &cached = idle_pipeline_graphs[i];
+      if (cached.dirty || ((!owner || cached.owner == owner) &&
+                           render_graph_matches(cached.graph, bmain, scene, view_layer)))
+      {
+        if (Depsgraph *graph = idle_render_graph_evict(cached,
+                                                       destroy_owner && cached.owner == owner))
+        {
+          idle_pipeline_graphs.remove_and_reorder(i);
+          stale_graphs.append(graph);
+        }
+      }
+    }
+  }
+  render_still_engine_depsgraph_free(stale_engine_graph);
+  for (Depsgraph *graph : stale_graphs) {
+    DEG_graph_free(graph);
+  }
+}
+
+void RE_InvalidatePipelineDepsgraphs(const Main *bmain,
+                                     const Scene *scene,
+                                     const ViewLayer *view_layer)
+{
+  idle_render_graphs_invalidate(nullptr, bmain, scene, view_layer);
+}
 
 /** \} */
 
@@ -546,6 +737,12 @@ Render *RE_NewInteractiveCompositorRender(const Scene *scene)
 void RE_FreeRender(Render *re)
 {
   RenderGlobal.render_list.remove(re);
+  idle_render_graphs_invalidate(re, nullptr, nullptr, nullptr, true);
+  /* The compositor can borrow the active pipeline graph. */
+  if (re->pipeline_depsgraph) {
+    RE_compositor_free(*re);
+    render_pipeline_depsgraph_free(re);
+  }
 
   MEM_delete(re);
 }
@@ -557,6 +754,7 @@ void RE_FreeViewRender(ViewRender *view_render)
 
 void RE_FreeAllRender()
 {
+  RE_InvalidatePipelineDepsgraphs(nullptr);
   while (!RenderGlobal.render_list.empty()) {
     RE_FreeRender(static_cast<Render *>(RenderGlobal.render_list.front()));
   }
@@ -579,6 +777,7 @@ void RE_FreeInteractiveCompositorRenders()
 
 void RE_FreeAllRenderResults()
 {
+  RE_InvalidatePipelineDepsgraphs(nullptr);
   for (Render *re : RenderGlobal.render_list) {
     render_result_free(re->result);
     render_result_free(re->pushedresult);
@@ -591,6 +790,10 @@ void RE_FreeAllRenderResults()
 
 void RE_FreeAllPersistentData()
 {
+  RE_InvalidatePipelineDepsgraphs(nullptr);
+  if (!BLI_thread_is_main()) {
+    return;
+  }
   for (Render *re : RenderGlobal.render_list) {
     if (re->engine != nullptr) {
       BLI_assert(!(re->engine->flag & RE_ENGINE_RENDERING));
@@ -620,6 +823,7 @@ static void re_gpu_texture_caches_free(Render *re)
 
 void RE_FreeGPUTextureCaches()
 {
+  GPU_offscreen_pool_invalidate();
   for (Render *re : RenderGlobal.render_list) {
     re_gpu_texture_caches_free(re);
   }
@@ -716,6 +920,10 @@ static void re_free_persistent_data(Render *re)
 
 void RE_FreePersistentData(const Scene *scene)
 {
+  RE_InvalidatePipelineDepsgraphs(nullptr, scene);
+  if (!BLI_thread_is_main()) {
+    return;
+  }
   /* Render engines can be kept around for quick re-render, this clears all or one scene. */
   if (scene) {
     Render *re = RE_GetSceneRender(scene);
@@ -1883,13 +2091,22 @@ static void render_update_depsgraph(Render *re)
   BKE_scene_update_sound(re->pipeline_depsgraph, re->main);
 }
 
-static void render_init_depsgraph(Render *re)
+static void render_init_depsgraph(Render *re, const bool reuse = false)
 {
   Scene *scene = re->scene;
   ViewLayer *view_layer = BKE_view_layer_default_render(re->scene);
 
-  re->pipeline_depsgraph = DEG_graph_new(re->main, scene, view_layer, DAG_EVAL_RENDER);
-  DEG_debug_name_set(re->pipeline_depsgraph, "RENDER PIPELINE");
+  Depsgraph *graph = render_pipeline_depsgraph_take(re, reuse);
+  if (graph && !render_graph_matches(graph, re->main, scene, view_layer)) {
+    DEG_graph_free(graph);
+    graph = nullptr;
+  }
+
+  if (!graph) {
+    graph = DEG_graph_new(re->main, scene, view_layer, DAG_EVAL_RENDER);
+    DEG_debug_name_set(graph, "RENDER PIPELINE");
+  }
+  re->pipeline_depsgraph = graph;
 
   /* Make sure there is a correct evaluated scene pointer. */
   DEG_graph_build_for_render_pipeline(re->pipeline_depsgraph);
@@ -1901,7 +2118,7 @@ static void render_init_depsgraph(Render *re)
 }
 
 /* Free data only needed during rendering operation. */
-static void render_pipeline_free(Render *re)
+static void render_pipeline_free(Render *re, bool retain_depsgraph = false)
 {
   if (re->engine && !RE_engine_use_persistent_data(re->engine)) {
     RE_engine_free(re->engine);
@@ -1911,11 +2128,14 @@ static void render_pipeline_free(Render *re)
   /* Destroy compositor that was using pipeline depsgraph. */
   RE_compositor_free(*re);
 
-  /* Destroy pipeline depsgraph. */
-  if (re->pipeline_depsgraph != nullptr) {
-    DEG_graph_free(re->pipeline_depsgraph);
-    re->pipeline_depsgraph = nullptr;
-    re->pipeline_scene_eval = nullptr;
+  re->pipeline_scene_eval = nullptr;
+  if (retain_depsgraph && re->pipeline_depsgraph) {
+    BLI_assert(BLI_thread_is_main());
+    std::scoped_lock lock(idle_render_graphs_mutex);
+    idle_pipeline_graphs.append({re, std::exchange(re->pipeline_depsgraph, nullptr)});
+  }
+  else {
+    render_pipeline_depsgraph_free(re);
   }
 
   /* Destroy the opengl context in the correct thread. */
@@ -1933,7 +2153,11 @@ void RE_RenderFrame(Render *re,
 {
   CLOG_INFO(&LOG, "Rendering frame %d", frame);
 
-  render_callback_exec_id(re, re->main, &scene->id, BKE_CB_EVT_RENDER_INIT);
+  const bool reuse_pipeline_depsgraph = pipeline_depsgraph_reuse_enabled() && BLI_thread_is_main();
+  const bool was_global_main = bmain == G_MAIN;
+  const unsigned int scene_uid = scene->id.session_uid;
+  render_callback_exec_id(
+      re, pipeline_depsgraph_reuse_enabled() ? bmain : re->main, &scene->id, BKE_CB_EVT_RENDER_INIT);
 
   /* Ugly global still...
    * is to prevent preview events and signal subdivision-surface etc to make full resolution. */
@@ -1942,9 +2166,11 @@ void RE_RenderFrame(Render *re,
   scene->r.cfra = frame;
   scene->r.subframe = subframe;
 
-  if (render_init_from_main(
-          re, &scene->r, bmain, scene, single_layer, camera_override, false, false))
-  {
+  const bool initialized = render_init_from_main(
+      re, &scene->r, bmain, scene, single_layer, camera_override, false, false);
+  const bool reuse_still_depsgraphs = reuse_pipeline_depsgraph && initialized &&
+                                      !(re->r.scemode & R_BUTS_PREVIEW);
+  if (initialized) {
     RenderData rd = dna::shallow_copy(scene->r);
     MEM_reset_peak_memory();
 
@@ -1953,9 +2179,11 @@ void RE_RenderFrame(Render *re,
     /* Reduce GPU memory usage so renderer has more space. */
     RE_FreeGPUTextureCaches();
 
-    render_init_depsgraph(re);
+    render_init_depsgraph(re, reuse_still_depsgraphs);
 
+    re->reuse_still_engine_depsgraph = reuse_still_depsgraphs;
     do_render_full_pipeline(re);
+    re->reuse_still_engine_depsgraph = false;
 
     const bool should_write = write_still && !(re->flag & R_SKIP_WRITE);
     if (should_write && !G.is_break) {
@@ -2002,7 +2230,18 @@ void RE_RenderFrame(Render *re,
                           &scene->id,
                           G.is_break ? BKE_CB_EVT_RENDER_CANCEL : BKE_CB_EVT_RENDER_COMPLETE);
 
-  render_pipeline_free(re);
+  if (!initialized || G.is_break) {
+    idle_render_graphs_invalidate(re, nullptr, nullptr, nullptr);
+  }
+  /* Completion handlers can replace the render scene or view layer. */
+  const bool retain_depsgraph = reuse_still_depsgraphs && !G.is_break && re->pipeline_depsgraph &&
+                                (!was_global_main || bmain == G_MAIN) &&
+                                BLI_findindex(&bmain->scenes, scene) != -1 &&
+                                scene->id.session_uid == scene_uid &&
+                                BLI_findindex(&scene->view_layers,
+                                              DEG_get_input_view_layer(re->pipeline_depsgraph)) !=
+                                    -1;
+  render_pipeline_free(re, retain_depsgraph);
 
   /* UGLY WARNING */
   G.is_rendering = false;
@@ -2030,6 +2269,7 @@ static bool use_eevee_for_freestyle_render(Render *re)
 
 void RE_RenderFreestyleStrokes(Render *re, Main *bmain, Scene *scene, const bool render)
 {
+  render_pipeline_depsgraph_take(re, false);
   if (render_init_from_main(re, &scene->r, bmain, scene, nullptr, nullptr, false, false)) {
     if (render) {
       char scene_engine[32];
@@ -2324,6 +2564,7 @@ void RE_RenderAnim(Render *re,
                    int efra,
                    int tfra)
 {
+  render_pipeline_depsgraph_take(re, false);
   if (sfra == efra) {
     CLOG_INFO(&LOG, "Rendering single frame");
   }
@@ -2613,6 +2854,7 @@ void RE_RenderAnim(Render *re,
 
 void RE_PreviewRender(Render *re, Main *bmain, Scene *sce)
 {
+  render_pipeline_depsgraph_take(re, false);
   /* Ensure within GPU render boundary. */
   const bool use_gpu = GPU_backend_get_type() != GPU_BACKEND_NONE;
   if (use_gpu) {
@@ -2681,6 +2923,7 @@ bool RE_ReadRenderResult(Scene *scene, Scene *scenode)
   if (re == nullptr) {
     re = RE_NewSceneRender(scene);
   }
+  render_pipeline_depsgraph_take(re, false);
   RE_InitState(re, nullptr, &scene->r, &scene->view_layers, nullptr, winx, winy, &disprect);
   re->scene = scene;
 

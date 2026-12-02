@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
+#include <utility>
 
 #include "MEM_guardedalloc.h"
 
@@ -666,12 +667,23 @@ static bool engine_keep_depsgraph(RenderEngine *engine)
   return (engine->re->r.mode & R_PERSISTENT_DATA) || (engine->type->flag & RE_USE_GPU_CONTEXT);
 }
 
+static bool engine_reuse_still_depsgraph(const RenderEngine &engine)
+{
+  const int flags = RE_INTERNAL | RE_USE_GPU_CONTEXT;
+  return engine.re->reuse_still_engine_depsgraph && BLI_thread_is_main() &&
+         !(engine.re->r.scemode & R_BUTS_PREVIEW) && (engine.type->flag & flags) == flags;
+}
+
 /* Depsgraph */
 static void engine_depsgraph_init(RenderEngine *engine, ViewLayer *view_layer)
 {
   Main *bmain = engine->re->main;
   Scene *scene = engine->re->scene;
   bool reuse_depsgraph = false;
+
+  if (!engine->depsgraph && engine_reuse_still_depsgraph(*engine)) {
+    engine->depsgraph = render_still_engine_depsgraph_take(*engine->re, view_layer);
+  }
 
   /* Reuse depsgraph from persistent data if possible. */
   if (engine->depsgraph) {
@@ -694,7 +706,9 @@ static void engine_depsgraph_init(RenderEngine *engine, ViewLayer *view_layer)
   if (!engine->depsgraph) {
     /* Ensure we only use persistent data for one scene / view layer at a time,
      * to avoid excessive memory usage. */
-    RE_FreePersistentData(nullptr);
+    if (!(engine->re->r.scemode & R_BUTS_PREVIEW)) {
+      RE_FreePersistentData(nullptr);
+    }
 
     /* Create new depsgraph if not cached with persistent data. */
     engine->depsgraph = DEG_graph_new(bmain, scene, view_layer, DAG_EVAL_RENDER);
@@ -1162,6 +1176,14 @@ bool RE_engine_render(Render *re, bool do_all)
     RE_RenderFreestyleExternal(re);
   }
 #endif
+
+  /* Keep the evaluated graph registered for edit tags between still renders. The engine and its
+   * render context still follow their usual teardown path in the pipeline. */
+  if (!G.is_break && re->engine == engine && engine->depsgraph &&
+      engine_reuse_still_depsgraph(*engine))
+  {
+    render_still_engine_depsgraph_store(*re, std::exchange(engine->depsgraph, nullptr));
+  }
 
   return true;
 }

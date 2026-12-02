@@ -55,6 +55,7 @@
 #include "DRW_engine.hh"
 
 #include "RE_engine.h"
+#include "RE_pipeline.h"
 
 #include "MEM_guardedalloc.h"
 
@@ -253,6 +254,7 @@ ViewLayer *BKE_view_layer_add(const Main *bmain,
 
 void BKE_view_layer_free(ViewLayer *view_layer)
 {
+  RE_InvalidatePipelineDepsgraphs(nullptr, nullptr, view_layer);
   BKE_view_layer_free_ex(view_layer, true);
 }
 

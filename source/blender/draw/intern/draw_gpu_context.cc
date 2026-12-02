@@ -333,8 +333,12 @@ void DRW_render_context_disable(Render *render)
   }
   else {
     /* Usually the case for a preview job. The `Render` is created inside the render thread which
-     * is too late to create a GPU context. */
+     * is too late to create a GPU context. Synchronous renders also use this context. */
     drw_gpu_preview_context_disable();
+    if (BLI_thread_is_main() && !G.background) {
+      /* The window is still marked drawable, so the next redraw assumes its context is active. */
+      wm_window_reset_drawable();
+    }
     GPU_render_end();
   }
 }
