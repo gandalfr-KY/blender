@@ -1652,6 +1652,8 @@ void wm_draw_update(bContext *C)
   GPU_context_main_lock();
 
   GPU_render_begin();
+  /* End offscreen reuse when returning to window drawing, even with no dirty regions. */
+  GPU_offscreen_pool_clear();
   GPU_render_step();
 
   BKE_image_free_unused_gpu_textures();

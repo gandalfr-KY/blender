@@ -164,6 +164,8 @@ class Texture {
 
   void attach_to(FrameBuffer *fb, GPUAttachmentType type);
   void detach_from(FrameBuffer *fb);
+  void detach_from_framebuffers_except(Span<FrameBuffer *> keep);
+  bool has_other_framebuffer(const FrameBuffer *fb) const;
   void update(eGPUDataFormat format, const void *data);
 
   void usage_set(eGPUTextureUsage usage_flags);

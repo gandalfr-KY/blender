@@ -26,6 +26,7 @@ struct BPyGPUOffScreen {
   PyObject_HEAD
   GPUOffScreen *ofs;
   GPUViewport *viewport;
+  bool color_texture_exposed;
 };
 
 [[nodiscard]] PyObject *BPyGPUOffScreen_CreatePyObject(GPUOffScreen *ofs) ATTR_NONNULL(1);

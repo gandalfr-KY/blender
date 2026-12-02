@@ -140,6 +140,7 @@ class VelocityModule {
   }
 
   void init();
+  void reset_viewport_history();
 
   void step_camera_sync();
   void step_sync(eVelocityStep step, float time);

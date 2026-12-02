@@ -96,7 +96,7 @@ void SceneState::init(const DRWContext *context,
                       bool scene_updated,
                       Object *camera_ob /*=nullptr*/)
 {
-  bool reset_taa = reset_taa_next_sample || scene_updated;
+  bool reset_taa = reset_taa_next_sample || scene_updated || context->reset_offscreen_history;
   reset_taa_next_sample = false;
 
   View3D *v3d = context->v3d;

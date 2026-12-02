@@ -69,6 +69,16 @@ struct RayTraceBuffer {
    */
   float4x4 history_persmat = float4x4::zero();
 
+  void reset_history()
+  {
+    radiance_feedback_tx.free();
+    history_persmat = float4x4::zero();
+    for (DenoiseBuffer &closure : closures) {
+      closure.valid_history = false;
+      closure.history_persmat = float4x4::zero();
+    }
+  }
+
   gpu::Texture *feedback_ensure(bool is_dummy, int2 extent)
   {
     eGPUTextureUsage usage_rw = GPU_TEXTURE_USAGE_SHADER_READ | GPU_TEXTURE_USAGE_SHADER_WRITE;

@@ -117,7 +117,7 @@ class Camera {
   Camera(Instance &inst, CameraData &data) : inst_(inst), data_(data) {};
   ~Camera() {};
 
-  void init();
+  void init(bool reset_history = false);
   void sync();
 
   /**

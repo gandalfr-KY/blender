@@ -240,6 +240,16 @@ class LightProbeModule {
   void sync_world(const blender::World *world, bool has_update);
   void end_sync();
 
+  void tag_sphere_probes_for_capture()
+  {
+    if (sphere_map_.is_empty()) {
+      return;
+    }
+    for (SphereProbe &probe : sphere_map_.values()) {
+      probe.do_render = true;
+    }
+  }
+
  private:
   void sync_sphere(const ObjectRef &ob_ref);
   void sync_volume(const ObjectRef &ob_ref);

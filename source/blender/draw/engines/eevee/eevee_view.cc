@@ -29,7 +29,14 @@ namespace blender::eevee {
 /** \name ShadingView
  * \{ */
 
-void ShadingView::init() {}
+void ShadingView::init(bool reset_history)
+{
+  if (reset_history) {
+    rt_buffer_opaque_.reset_history();
+    rt_buffer_refract_.reset_history();
+    dof_buffer_.stabilize_history_tx_.release();
+  }
+}
 
 void ShadingView::sync()
 {

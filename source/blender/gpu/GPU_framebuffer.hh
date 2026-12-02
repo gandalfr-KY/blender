@@ -662,6 +662,20 @@ GPUOffScreen *GPU_offscreen_create(int width,
  */
 void GPU_offscreen_free(GPUOffScreen *offscreen);
 
+struct GPUViewport;
+
+bool GPU_offscreen_pool_enabled();
+GPUOffScreen *GPU_offscreen_pool_acquire(
+    int width, int height, gpu::TextureFormat format, GPUViewport **r_viewport, char err_out[256]);
+/** Return a lease or free both resources if it is ineligible. */
+void GPU_offscreen_pool_release(GPUOffScreen *ofs,
+                                GPUViewport *viewport,
+                                bool color_texture_exposed);
+/** Free idle offscreens belonging to the active context, inside a GPU render boundary. */
+void GPU_offscreen_pool_clear();
+/** Free idle offscreens in the active context and invalidate leases in other contexts. */
+void GPU_offscreen_pool_invalidate();
+
 /**
  * Unbind a #GPUOffScreen from a #GPUContext.
  * If \a save is true, it will save the currently bound framebuffer into a stack.
@@ -724,6 +738,8 @@ void GPU_offscreen_viewport_data_get(GPUOffScreen *offscreen,
                                      gpu::FrameBuffer **r_fb,
                                      gpu::Texture **r_color,
                                      gpu::Texture **r_depth);
+/** Detach the borrowed depth texture from the viewport's framebuffers after drawing. */
+void GPU_offscreen_viewport_depth_detach(GPUOffScreen *offscreen);
 
 /** \} */
 

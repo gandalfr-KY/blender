@@ -159,6 +159,11 @@ class VolumeModule {
   }
 
   void init();
+  void reset_history()
+  {
+    valid_history_ = false;
+    history_viewmat_ = float4x4::zero();
+  }
 
   void begin_sync();
 

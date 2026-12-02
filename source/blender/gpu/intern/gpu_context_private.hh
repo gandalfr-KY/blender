@@ -29,6 +29,7 @@ class GHOST_IWindow;
 namespace blender {
 
 struct GPUMatrixState;
+struct GPUOffScreen;
 
 namespace gpu {
 
@@ -78,6 +79,11 @@ class Context {
 
   /** Texture pool used to recycle temporary texture (or render target) memory. */
   TexturePool *texture_pool = nullptr;
+
+  Vector<GPUOffScreen *> idle_offscreens;
+  uint64_t offscreen_pool_generation = 0;
+  void offscreen_pool_clear();
+  void offscreen_pool_validate();
 
   /** Global state to avoid setting the srgb builtin uniform for every shader bind. */
   int shader_builtin_srgb_transform = 0;

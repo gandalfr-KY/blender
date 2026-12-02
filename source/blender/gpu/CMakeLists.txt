@@ -73,6 +73,7 @@ set(SRC
   intern/gpu_codegen.cc
   intern/gpu_compute.cc
   intern/gpu_context.cc
+  intern/gpu_memory_budget.cc
   intern/gpu_debug.cc
   intern/gpu_framebuffer.cc
   intern/gpu_immediate.cc
@@ -135,6 +136,7 @@ set(SRC
   GPU_compilation_subprocess.hh
   GPU_compute.hh
   GPU_context.hh
+  GPU_memory_budget.hh
   GPU_debug.hh
   GPU_format.hh
   GPU_framebuffer.hh

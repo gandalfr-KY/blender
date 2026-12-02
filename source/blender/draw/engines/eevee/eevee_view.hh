@@ -73,7 +73,7 @@ class ShadingView {
 
   ~ShadingView() {};
 
-  void init();
+  void init(bool reset_history);
 
   void sync();
 
@@ -121,10 +121,10 @@ class MainView {
   {
   }
 
-  void init()
+  void init(bool reset_history = false)
   {
     for (auto i : IndexRange(6)) {
-      shading_views_[i].init();
+      shading_views_[i].init(reset_history);
     }
   }
 

@@ -223,6 +223,26 @@ void Texture::detach_from(FrameBuffer *fb)
   BLI_assert_msg(0, "GPU: Error: Texture: Framebuffer is not attached");
 }
 
+void Texture::detach_from_framebuffers_except(Span<FrameBuffer *> keep)
+{
+  for (int i = 0; i < ARRAY_SIZE(fb_); i++) {
+    if (fb_[i] && !keep.contains(fb_[i])) {
+      fb_[i]->attachment_remove(fb_attachment_[i]);
+      fb_[i] = nullptr;
+    }
+  }
+}
+
+bool Texture::has_other_framebuffer(const FrameBuffer *fb) const
+{
+  for (const FrameBuffer *attachment : fb_) {
+    if (attachment && attachment != fb) {
+      return true;
+    }
+  }
+  return false;
+}
+
 void Texture::update(eGPUDataFormat format, const void *data)
 {
   int mip = 0;

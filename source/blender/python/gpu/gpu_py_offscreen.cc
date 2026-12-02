@@ -291,10 +291,11 @@ static PyObject *pygpu_offscreen__tp_new(PyTypeObject * /*self*/, PyObject *args
   BPYGPU_IS_INIT_OR_ERROR_OBJ;
 
   GPUOffScreen *ofs = nullptr;
+  GPUViewport *viewport = nullptr;
   int width, height;
   PyC_StringEnum pygpu_textureformat = {pygpu_framebuffer_color_texture_formats,
                                         int(gpu::TextureFormat::UNORM_8_8_8_8)};
-  char err_out[256];
+  char err_out[256] = {};
 
   static const char *_keywords[] = {"width", "height", "format", nullptr};
   static _PyArg_Parser _parser = {
@@ -313,13 +314,19 @@ static PyObject *pygpu_offscreen__tp_new(PyTypeObject * /*self*/, PyObject *args
   }
 
   if (GPU_context_active_get()) {
-    ofs = GPU_offscreen_create(width,
-                               height,
-                               true,
-                               gpu::TextureFormat(pygpu_textureformat.value_found),
-                               GPU_TEXTURE_USAGE_SHADER_READ | GPU_TEXTURE_USAGE_HOST_READ,
-                               false,
-                               err_out);
+    const auto format = gpu::TextureFormat(pygpu_textureformat.value_found);
+    if (GPU_offscreen_pool_enabled()) {
+      ofs = GPU_offscreen_pool_acquire(width, height, format, &viewport, err_out);
+    }
+    else {
+      ofs = GPU_offscreen_create(width,
+                                 height,
+                                 true,
+                                 format,
+                                 GPU_TEXTURE_USAGE_SHADER_READ | GPU_TEXTURE_USAGE_HOST_READ,
+                                 false,
+                                 err_out);
+    }
   }
   else {
     STRNCPY_UTF8(err_out, "No active GPU context found");
@@ -332,7 +339,13 @@ static PyObject *pygpu_offscreen__tp_new(PyTypeObject * /*self*/, PyObject *args
     return nullptr;
   }
 
-  return BPyGPUOffScreen_CreatePyObject(ofs);
+  PyObject *object = BPyGPUOffScreen_CreatePyObject(ofs);
+  if (!object) {
+    GPU_offscreen_pool_release(ofs, viewport, false);
+    return nullptr;
+  }
+  reinterpret_cast<BPyGPUOffScreen *>(object)->viewport = viewport;
+  return object;
 }
 
 PyDoc_STRVAR(
@@ -368,6 +381,7 @@ PyDoc_STRVAR(
 static PyObject *pygpu_offscreen_texture_color_get(BPyGPUOffScreen *self, void * /*type*/)
 {
   BPY_GPU_OFFSCREEN_CHECK_OBJ(self);
+  self->color_texture_exposed = true;
   gpu::Texture *texture = GPU_offscreen_color_texture(self->ofs);
   return BPyGPUTexture_CreatePyObject(texture, true);
 }
@@ -517,24 +531,17 @@ static PyObject *pygpu_offscreen_free(BPyGPUOffScreen *self)
 {
   BPY_GPU_OFFSCREEN_CHECK_OBJ(self);
 
-  if (self->viewport) {
-    GPU_viewport_free(self->viewport);
-    self->viewport = nullptr;
-  }
-
-  GPU_offscreen_free(self->ofs);
+  GPU_offscreen_pool_release(self->ofs, self->viewport, self->color_texture_exposed);
   self->ofs = nullptr;
+  self->viewport = nullptr;
   Py_RETURN_NONE;
 }
 #endif
 
 static void BPyGPUOffScreen__tp_dealloc(BPyGPUOffScreen *self)
 {
-  if (self->viewport) {
-    GPU_viewport_free(self->viewport);
-  }
   if (self->ofs) {
-    GPU_offscreen_free(self->ofs);
+    GPU_offscreen_pool_release(self->ofs, self->viewport, self->color_texture_exposed);
   }
   Py_TYPE(self)->tp_free(reinterpret_cast<PyObject *>(self));
 }
@@ -676,8 +683,12 @@ PyObject *BPyGPUOffScreen_CreatePyObject(GPUOffScreen *ofs)
   BPyGPUOffScreen *self;
 
   self = PyObject_New(BPyGPUOffScreen, &BPyGPUOffScreen_Type);
+  if (!self) {
+    return nullptr;
+  }
   self->ofs = ofs;
   self->viewport = nullptr;
+  self->color_texture_exposed = false;
 
   return reinterpret_cast<PyObject *>(self);
 }

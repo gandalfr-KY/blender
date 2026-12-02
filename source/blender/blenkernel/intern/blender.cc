@@ -43,6 +43,8 @@
 
 #include "DEG_depsgraph.hh"
 
+#include "GPU_framebuffer.hh"
+
 #include "RE_texture.h"
 
 #include "BLF_api.hh"
@@ -220,6 +222,7 @@ void BKE_blender_globals_clear()
     return;
   }
   BLI_assert(G_MAIN->is_global_main);
+  GPU_offscreen_pool_invalidate();
   BKE_main_free(G_MAIN); /* free all lib data */
 
   G_MAIN = nullptr;

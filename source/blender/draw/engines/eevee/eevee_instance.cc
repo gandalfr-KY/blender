@@ -154,6 +154,7 @@ void Instance::init(const int2 &output_res,
   manager = DRW_manager_get();
   update_eval_members();
 
+  const bool reset_history = draw_ctx->reset_offscreen_history;
   info_ = "";
 
   if (is_viewport()) {
@@ -164,6 +165,13 @@ void Instance::init(const int2 &output_res,
     is_painting = draw_ctx->is_painting();
     is_transforming = draw_ctx->is_transforming();
     draw_overlays = v3d && (v3d->flag2 & V3D_HIDE_OVERLAYS) == 0;
+
+    if (reset_history) {
+      sampling.reset();
+      velocity.reset_viewport_history();
+      volume.reset_history();
+      light_probes.tag_sphere_probes_for_capture();
+    }
 
     /* Note: Do not update the value here as we use it during sync for checking ID updates. */
     if (depsgraph_last_update_ != DEG_get_update_count(depsgraph)) {
@@ -218,7 +226,7 @@ void Instance::init(const int2 &output_res,
   anisotropic_filtering = GPU_anisotropic_filtering_flags(scene->r.anisotropic_filter);
 
   sampling.init(scene);
-  camera.init();
+  camera.init(reset_history);
   film.init(output_res, output_rect);
   render_buffers.init();
   ambient_occlusion.init();
@@ -227,7 +235,7 @@ void Instance::init(const int2 &output_res,
   depth_of_field.init();
   shadows.init();
   motion_blur.init();
-  main_view.init();
+  main_view.init(reset_history);
   light_probes.init();
   planar_probes.init();
   /* Irradiance Cache needs reflection probes to be initialized. */

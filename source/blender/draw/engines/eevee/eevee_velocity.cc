@@ -39,6 +39,15 @@ namespace blender::eevee {
  *
  * \{ */
 
+void VelocityModule::reset_viewport_history()
+{
+  velocity_map.clear();
+  geometry_map.clear();
+  object_steps_usage = int3(0);
+  camera_steps[STEP_PREVIOUS]->initialized = false;
+  camera_steps[STEP_CURRENT]->initialized = false;
+}
+
 void VelocityModule::init()
 {
   if (!inst_.is_viewport() && !inst_.is_baking() &&

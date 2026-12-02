@@ -83,6 +83,7 @@ Context::Context()
 
 Context::~Context()
 {
+  BLI_assert(idle_offscreens.is_empty());
   /* Derived class should have called free_resources already. */
   BLI_assert(front_left == nullptr);
   BLI_assert(back_left == nullptr);
@@ -220,6 +221,7 @@ void GPU_context_discard(GPUContext *ctx_)
   GPUBackend *backend = GPUBackend::get();
   /* Flush any remaining printf while making sure we are inside render boundaries. */
   backend->render_begin();
+  ctx->offscreen_pool_clear();
   printf_end(ctx);
   backend->render_end();
 
@@ -250,6 +252,9 @@ void GPU_context_active_set(GPUContext *ctx_)
 
   if (ctx) {
     ctx->activate();
+    if (!ctx->idle_offscreens.is_empty()) {
+      ctx->offscreen_pool_validate();
+    }
     /* It can happen that the previous context drew with a different color-space.
      * In the case where the new context is drawing with the same shader that was previously bound
      * (shader binding optimization), the uniform would not be set again because the dirty flag

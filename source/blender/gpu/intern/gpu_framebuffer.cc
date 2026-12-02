@@ -6,16 +6,25 @@
  * \ingroup gpu
  */
 
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cstring>
+
 #include "MEM_guardedalloc.h"
 
 #include "BLI_math_base.h"
+#include "BLI_path_utils.hh"
 #include "BLI_string.h"
 #include "BLI_utildefines.h"
 
 #include "CLG_log.h"
 
 #include "GPU_capabilities.hh"
+#include "GPU_context.hh"
+#include "GPU_memory_budget.hh"
 #include "GPU_texture.hh"
+#include "GPU_viewport.hh"
 
 #include "gpu_backend.hh"
 #include "gpu_context_private.hh"
@@ -683,7 +692,19 @@ struct GPUOffScreen {
 
   gpu::Texture *color;
   gpu::Texture *depth;
+
+  GPUViewport *idle_viewport;
+  GPUSamplerState initial_color_sampler;
+  uint64_t pool_generation;
+  uint64_t usage_before_create;
+  uint64_t pool_bytes;
+  int pool_context_id;
+  int saved_bind_count;
+  bool pool_eligible;
 };
+
+static std::atomic<uint64_t> offscreen_pool_epoch = 1;
+static std::atomic<uint64_t> idle_offscreen_total_bytes = 0;
 
 /**
  * Returns the correct frame-buffer for the current context.
@@ -814,15 +835,21 @@ void GPU_offscreen_bind(GPUOffScreen *offscreen, bool save)
   if (save) {
     gpu::FrameBuffer *fb = GPU_framebuffer_active_get();
     GPU_framebuffer_push(fb);
+    if (offscreen->pool_eligible) {
+      offscreen->saved_bind_count++;
+    }
   }
   gpu_offscreen_fb_get(offscreen)->bind(false);
 }
 
-void GPU_offscreen_unbind(GPUOffScreen * /*offscreen*/, bool restore)
+void GPU_offscreen_unbind(GPUOffScreen *offscreen, bool restore)
 {
   gpu::FrameBuffer *fb = nullptr;
   if (restore) {
     fb = GPU_framebuffer_pop();
+    if (offscreen && offscreen->pool_eligible && offscreen->saved_bind_count > 0) {
+      offscreen->saved_bind_count--;
+    }
   }
 
   if (fb) {
@@ -890,6 +917,249 @@ void GPU_offscreen_viewport_data_get(GPUOffScreen *offscreen,
   *r_fb = gpu_offscreen_fb_get(offscreen);
   *r_color = offscreen->color;
   *r_depth = offscreen->depth;
+}
+
+void GPU_offscreen_viewport_depth_detach(GPUOffScreen *offscreen)
+{
+  if (!offscreen->depth) {
+    return;
+  }
+  std::array<gpu::FrameBuffer *, GPUOffScreen::MAX_CTX_FB_LEN> keep;
+  for (int i = 0; i < GPUOffScreen::MAX_CTX_FB_LEN; i++) {
+    keep[i] = offscreen->framebuffers[i].fb;
+  }
+  offscreen->depth->detach_from_framebuffers_except(keep);
+}
+
+bool GPU_offscreen_pool_enabled()
+{
+  static const bool enabled = [] {
+    const char *value = BLI_getenv("BLENDER_VRCHAT_OPT_OFFSCREEN_POOL");
+    return value && std::strcmp(value, "1") == 0;
+  }();
+  return enabled;
+}
+
+static void offscreen_pool_evict(Context &ctx)
+{
+  GPUOffScreen *ofs = ctx.idle_offscreens.first();
+  ctx.idle_offscreens.remove(0);
+  idle_offscreen_total_bytes.fetch_sub(ofs->pool_bytes);
+  if (ofs->idle_viewport) {
+    GPU_viewport_free(ofs->idle_viewport);
+  }
+  GPU_offscreen_free(ofs);
+}
+
+void gpu::Context::offscreen_pool_clear()
+{
+  while (!idle_offscreens.is_empty()) {
+    offscreen_pool_evict(*this);
+  }
+}
+
+void gpu::Context::offscreen_pool_validate()
+{
+  const uint64_t generation = offscreen_pool_epoch.load();
+  if (this->offscreen_pool_generation != generation) {
+    offscreen_pool_clear();
+    this->offscreen_pool_generation = generation;
+  }
+}
+
+void GPU_offscreen_pool_clear()
+{
+  if (Context *ctx = Context::get()) {
+    ctx->offscreen_pool_clear();
+  }
+}
+
+void GPU_offscreen_pool_invalidate()
+{
+  if (!GPU_offscreen_pool_enabled()) {
+    return;
+  }
+  offscreen_pool_epoch.fetch_add(1);
+  /* Inactive contexts drain their invalidated leases on activation or discard. */
+  if (Context *ctx = Context::get(); ctx && !ctx->idle_offscreens.is_empty()) {
+    GPU_render_begin();
+    ctx->offscreen_pool_validate();
+    GPU_render_end();
+  }
+}
+
+static uint64_t offscreen_pool_limit(const GPUMemoryBudget &budget)
+{
+  const GPUMemoryBudget system = GPU_memory_budget_query_system();
+  /* OpenGL resident allocations, including EEVEE's shadow atlas, can increase the DXGI
+   * usage delta even when Vulkan can satisfy the same requests out of already charged blocks.
+   * Leave more room for a full OpenGL viewport while retaining the independent RAM limit. */
+  const uint64_t gpu_divisor = GPU_backend_get_type() == GPU_BACKEND_OPENGL ? 4 : 8;
+  return budget.valid && system.valid ?
+             std::min(budget.headroom_bytes / gpu_divisor, system.headroom_bytes / 8) :
+             0;
+}
+
+GPUOffScreen *GPU_offscreen_pool_acquire(
+    int width, int height, gpu::TextureFormat format, GPUViewport **r_viewport, char err_out[256])
+{
+  Context &ctx = *Context::get();
+  ctx.offscreen_pool_validate();
+  width = max_ii(1, width);
+  height = max_ii(1, height);
+  for (int64_t i = ctx.idle_offscreens.size(); i-- > 0;) {
+    GPUOffScreen *ofs = ctx.idle_offscreens[i];
+    if (GPU_offscreen_width(ofs) != width || GPU_offscreen_height(ofs) != height ||
+        GPU_offscreen_format(ofs) != format ||
+        idle_offscreen_total_bytes.load() > offscreen_pool_limit(GPU_memory_budget_query()))
+    {
+      continue;
+    }
+
+    ctx.idle_offscreens.remove(i);
+    idle_offscreen_total_bytes.fetch_sub(ofs->pool_bytes);
+    CLOG_DEBUG(&gpu::LOG, "Reusing offscreen lease in context %d", ctx.context_id);
+    *r_viewport = ofs->idle_viewport;
+    ofs->idle_viewport = nullptr;
+    if (*r_viewport) {
+      GPU_viewport_reset_offscreen_history(*r_viewport);
+      GPU_viewport_tag_update(*r_viewport);
+    }
+
+    gpu::FrameBuffer *fb = gpu_offscreen_fb_get(ofs);
+    fb->bind(false);
+    fb->viewport_reset();
+    fb->scissor_reset();
+    fb->scissor_test_set(false);
+    GPU_framebuffer_clear_color_depth_stencil(fb, double4(0.0), 0.0f, 0);
+    GPU_framebuffer_restore();
+    return ofs;
+  }
+
+  /* A different capture size or format may create another full draw-engine instance. */
+  ctx.offscreen_pool_clear();
+  const GPUMemoryBudget budget = GPU_memory_budget_query();
+  GPUOffScreen *ofs = GPU_offscreen_create(width,
+                                           height,
+                                           true,
+                                           format,
+                                           GPU_TEXTURE_USAGE_SHADER_READ |
+                                               GPU_TEXTURE_USAGE_HOST_READ,
+                                           false,
+                                           err_out);
+  if (ofs && budget.valid) {
+    ofs->pool_eligible = true;
+    ofs->pool_context_id = ctx.context_id;
+    ofs->pool_generation = ctx.offscreen_pool_generation;
+    ofs->usage_before_create = budget.usage_bytes;
+    ofs->initial_color_sampler = ofs->color->sampler_state;
+  }
+  else if (ofs) {
+    CLOG_DEBUG(&gpu::LOG, "Offscreen lease unavailable: no GPU memory budget");
+  }
+  return ofs;
+}
+
+static bool offscreen_pool_try_retain(GPUOffScreen *ofs,
+                                      GPUViewport *viewport,
+                                      bool color_texture_exposed)
+{
+  Context *ctx = ofs->pool_eligible ? Context::get() : nullptr;
+  if (!ctx || ofs->pool_context_id != ctx->context_id ||
+      ofs->pool_generation != offscreen_pool_epoch.load() || ofs->saved_bind_count != 0 ||
+      ofs->color->refcount != 1)
+  {
+    return false;
+  }
+
+  const auto &framebuffers = ofs->framebuffers;
+  gpu::FrameBuffer *fb = framebuffers[0].fb;
+  const auto saved_fbs = Span(FrameBufferStack.framebuffers, FrameBufferStack.top);
+  if (framebuffers[1].fb || ctx->active_fb == fb || saved_fbs.contains(fb) ||
+      ofs->color->has_other_framebuffer(fb))
+  {
+    return false;
+  }
+#ifndef GPU_NO_USE_PY_REFERENCES
+  if (GPU_framebuffer_py_reference_get(fb)) {
+    return false;
+  }
+#endif
+
+  /* Only retain the most recent lease, even if several offscreens were in use. */
+  ctx->offscreen_pool_clear();
+  const GPUMemoryBudget budget = GPU_memory_budget_query();
+  const uint64_t limit = offscreen_pool_limit(budget);
+  /* Count at least the explicit render targets. The measured increase also accounts for
+   * allocations made by draw engines, including persistent shadow and history buffers. */
+  const uint64_t pixel_bytes = gpu::to_bytesize(GPU_offscreen_format(ofs)) +
+                               gpu::to_bytesize(GPU_texture_format(ofs->depth)) +
+                               (viewport ? GPU_viewport_offscreen_pixel_bytes(viewport) : 0);
+  const uint64_t target_bytes = uint64_t(GPU_offscreen_width(ofs)) *
+                                uint64_t(GPU_offscreen_height(ofs)) * pixel_bytes;
+  const uint64_t usage_increase = budget.usage_bytes > ofs->usage_before_create ?
+                                      budget.usage_bytes - ofs->usage_before_create :
+                                      0;
+  ofs->pool_bytes = std::max({ofs->pool_bytes, target_bytes, usage_increase});
+  /* Suballocations can reuse existing Vulkan memory blocks without increasing DXGI usage. */
+  if (viewport && (budget.headroom_bytes < 0.15 * budget.budget_bytes ||
+                   ofs->pool_bytes > budget.headroom_bytes / 4))
+  {
+    CLOG_DEBUG(&gpu::LOG,
+               "Offscreen viewport lease has insufficient GPU headroom: %llu of %llu bytes",
+               static_cast<unsigned long long>(budget.headroom_bytes),
+               static_cast<unsigned long long>(budget.budget_bytes));
+    return false;
+  }
+  if (ofs->pool_bytes > limit) {
+    CLOG_DEBUG(&gpu::LOG,
+               "Offscreen lease exceeds its budget: %llu bytes (targets %llu, usage delta %llu), "
+               "limit %llu, GPU headroom %llu",
+               static_cast<unsigned long long>(ofs->pool_bytes),
+               static_cast<unsigned long long>(target_bytes),
+               static_cast<unsigned long long>(usage_increase),
+               static_cast<unsigned long long>(limit),
+               static_cast<unsigned long long>(budget.headroom_bytes));
+    return false;
+  }
+
+  const uint64_t remaining = limit - ofs->pool_bytes;
+  uint64_t total = idle_offscreen_total_bytes.load();
+  while (total <= remaining) {
+    if (idle_offscreen_total_bytes.compare_exchange_weak(total, total + ofs->pool_bytes)) {
+      CLOG_DEBUG(&gpu::LOG,
+                 "Retaining offscreen lease in context %d: %llu bytes (targets %llu, usage delta "
+                 "%llu), limit %llu, GPU headroom %llu",
+                 ctx->context_id,
+                 static_cast<unsigned long long>(ofs->pool_bytes),
+                 static_cast<unsigned long long>(target_bytes),
+                 static_cast<unsigned long long>(usage_increase),
+                 static_cast<unsigned long long>(limit),
+                 static_cast<unsigned long long>(budget.headroom_bytes));
+      if (color_texture_exposed) {
+        ofs->color->sampler_state = ofs->initial_color_sampler;
+      }
+      GPU_texture_unbind(ofs->color);
+      GPU_texture_unbind(ofs->depth);
+      ofs->idle_viewport = viewport;
+      ctx->idle_offscreens.append(ofs);
+      return true;
+    }
+  }
+  return false;
+}
+
+void GPU_offscreen_pool_release(GPUOffScreen *ofs,
+                                GPUViewport *viewport,
+                                bool color_texture_exposed)
+{
+  if (offscreen_pool_try_retain(ofs, viewport, color_texture_exposed)) {
+    return;
+  }
+  if (viewport) {
+    GPU_viewport_free(viewport);
+  }
+  GPU_offscreen_free(ofs);
 }
 
 /** \} */

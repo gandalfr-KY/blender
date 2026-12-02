@@ -28,8 +28,14 @@ namespace blender::eevee {
 /** \name Camera
  * \{ */
 
-void Camera::init()
+void Camera::init(bool reset_history)
 {
+  if (reset_history) {
+    last_camera_object_ = nullptr;
+    overscan_ = -1.0f;
+    is_camera_object_ = false;
+    data_.initialized = false;
+  }
   const Object *camera_eval = inst_.camera_eval_object;
 
   CameraData &data = data_;

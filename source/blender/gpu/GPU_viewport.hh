@@ -8,6 +8,8 @@
 
 #pragma once
 
+#include <cstdint>
+
 #include "DNA_scene_types.h"
 #include "DNA_vec_types.h"
 
@@ -78,6 +80,13 @@ DRWData **GPU_viewport_data_get(GPUViewport *viewport);
 void GPU_viewport_stereo_composite(GPUViewport *viewport, Stereo3dFormat *stereo_format);
 
 void GPU_viewport_tag_update(GPUViewport *viewport);
+/** Reset temporal state on the first draw of a new offscreen lease. */
+void GPU_viewport_reset_offscreen_history(GPUViewport *viewport);
+bool GPU_viewport_prepare_offscreen_draw(GPUViewport *viewport,
+                                         const void *depsgraph,
+                                         const void *region,
+                                         unsigned int scene_uid);
+uint64_t GPU_viewport_offscreen_pixel_bytes(const GPUViewport *viewport);
 bool GPU_viewport_do_update(GPUViewport *viewport);
 
 int GPU_viewport_active_view_get(GPUViewport *viewport);

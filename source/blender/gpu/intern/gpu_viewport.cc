@@ -29,6 +29,8 @@
 #include "GPU_texture.hh"
 #include "GPU_viewport.hh"
 
+#include "gpu_texture_private.hh"
+
 #include "DRW_engine.hh"
 
 #include "MEM_guardedalloc.h"
@@ -86,6 +88,11 @@ struct GPUViewport {
   /* TODO(@fclem): the UV-image display use the viewport but do not set any view transform for the
    * moment. The end goal would be to let the GPUViewport do the color management. */
   bool do_color_management = false;
+  bool reuse_offscreen_colors = false;
+  bool reset_offscreen_history = false;
+  const void *offscreen_depsgraph = nullptr;
+  const void *offscreen_region = nullptr;
+  unsigned int offscreen_scene_uid = 0;
   GPUViewportBatch batch;
 };
 
@@ -97,6 +104,45 @@ enum {
 void GPU_viewport_tag_update(GPUViewport *viewport)
 {
   viewport->flag |= DO_UPDATE;
+}
+
+void GPU_viewport_reset_offscreen_history(GPUViewport *viewport)
+{
+  viewport->reset_offscreen_history = true;
+}
+
+bool GPU_viewport_prepare_offscreen_draw(GPUViewport *viewport,
+                                         const void *depsgraph,
+                                         const void *region,
+                                         unsigned int scene_uid)
+{
+  if ((viewport->offscreen_depsgraph != depsgraph || viewport->offscreen_region != region ||
+       viewport->offscreen_scene_uid != scene_uid) &&
+      viewport->draw_data)
+  {
+    DRW_viewport_data_free(viewport->draw_data);
+    viewport->draw_data = nullptr;
+  }
+  viewport->offscreen_depsgraph = depsgraph;
+  viewport->offscreen_region = region;
+  viewport->offscreen_scene_uid = scene_uid;
+  const bool reset_history = viewport->reset_offscreen_history;
+  viewport->reset_offscreen_history = false;
+  return reset_history;
+}
+
+uint64_t GPU_viewport_offscreen_pixel_bytes(const GPUViewport *viewport)
+{
+  uint64_t bytes = 0;
+  for (int view = 0; view < 2; view++) {
+    if (viewport->color_render_tx[view]) {
+      bytes += gpu::to_bytesize(GPU_texture_format(viewport->color_render_tx[view]));
+    }
+    if (viewport->color_overlay_tx[view]) {
+      bytes += gpu::to_bytesize(GPU_texture_format(viewport->color_overlay_tx[view]));
+    }
+  }
+  return bytes;
 }
 
 bool GPU_viewport_do_update(GPUViewport *viewport)
@@ -209,7 +255,10 @@ void GPU_viewport_bind(GPUViewport *viewport, int view, const rcti *rect)
   rect_size[0] = BLI_rcti_size_x(rect) + 1;
   rect_size[1] = BLI_rcti_size_y(rect) + 1;
 
+  /* End the offscreen reuse interval before allocating window viewport resources. */
+  GPU_offscreen_pool_clear();
   DRW_gpu_context_enable();
+  GPU_offscreen_pool_clear();
 
   if (viewport->size != rect_size) {
     copy_v2_v2_int(viewport->size, rect_size);
@@ -224,8 +273,15 @@ void GPU_viewport_bind_from_offscreen(GPUViewport *viewport, GPUOffScreen *ofs, 
 {
   gpu::Texture *color, *depth;
   gpu::FrameBuffer *fb;
-  viewport->size[0] = GPU_offscreen_width(ofs);
-  viewport->size[1] = GPU_offscreen_height(ofs);
+  const int2 size(GPU_offscreen_width(ofs), GPU_offscreen_height(ofs));
+  viewport->reuse_offscreen_colors = !is_xr_surface && GPU_offscreen_pool_enabled();
+  const bool reuse_colors = viewport->reuse_offscreen_colors && viewport->size == size &&
+                            viewport->color_render_tx[0] && viewport->color_overlay_tx[0] &&
+                            GPU_texture_format(viewport->color_render_tx[0]) ==
+                                gpu::TextureFormat::SFLOAT_16_16_16_16 &&
+                            GPU_texture_format(viewport->color_overlay_tx[0]) ==
+                                gpu::TextureFormat::SRGBA_8_8_8_8;
+  viewport->size = size;
 
   GPU_offscreen_viewport_data_get(ofs, &fb, &color, &depth);
 
@@ -233,7 +289,7 @@ void GPU_viewport_bind_from_offscreen(GPUViewport *viewport, GPUOffScreen *ofs, 
    * #wm_xr_session_surface_offscreen_ensure()), so don't free here as it has a significant
    * performance impact (leads to texture re-creation in #gpu_viewport_textures_create() every VR
    * drawing iteration). */
-  if (!is_xr_surface) {
+  if (!is_xr_surface && !reuse_colors) {
     gpu_viewport_textures_free(viewport);
   }
 
@@ -241,6 +297,16 @@ void GPU_viewport_bind_from_offscreen(GPUViewport *viewport, GPUOffScreen *ofs, 
   viewport->depth_tx = depth;
 
   gpu_viewport_textures_create(viewport);
+  if (reuse_colors) {
+    /* Match the initial contents of newly allocated render and overlay buffers. */
+    const float clear[4] = {};
+    for (int view = 0; view < 2; view++) {
+      if (viewport->color_render_tx[view]) {
+        GPU_texture_clear(viewport->color_render_tx[view], GPU_DATA_FLOAT, clear);
+        GPU_texture_clear(viewport->color_overlay_tx[view], GPU_DATA_FLOAT, clear);
+      }
+    }
+  }
 }
 
 void GPU_viewport_colorspace_set(GPUViewport *viewport,
@@ -549,6 +615,10 @@ void GPU_viewport_unbind_from_offscreen(GPUViewport *viewport,
   const int view = 0;
 
   if (viewport->color_render_tx[view] == nullptr) {
+    if (viewport->reuse_offscreen_colors) {
+      GPU_offscreen_viewport_depth_detach(ofs);
+      viewport->depth_tx = nullptr;
+    }
     return;
   }
 
@@ -570,6 +640,9 @@ void GPU_viewport_unbind_from_offscreen(GPUViewport *viewport,
   gpu_viewport_draw_colormanaged(
       viewport, view, &pos_rect, &uv_rect, display_colorspace, do_overlay_merge);
 
+  if (viewport->reuse_offscreen_colors) {
+    GPU_offscreen_viewport_depth_detach(ofs);
+  }
   /* This one is from the offscreen. Don't free it with the viewport. */
   viewport->depth_tx = nullptr;
 }
@@ -577,6 +650,8 @@ void GPU_viewport_unbind_from_offscreen(GPUViewport *viewport,
 void GPU_viewport_unbind(GPUViewport * /*viewport*/)
 {
   GPU_framebuffer_restore();
+  /* Draw callbacks can also capture offscreens in the shared draw context. */
+  GPU_offscreen_pool_clear();
   DRW_gpu_context_disable();
 }
 

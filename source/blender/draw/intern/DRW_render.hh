@@ -244,6 +244,8 @@ struct DRWContext {
 
   /** Optional associated viewport. Can be nullptr. */
   GPUViewport *viewport = nullptr;
+  /** First draw using the viewport after an idle offscreen lease was checked out. */
+  bool reset_offscreen_history = false;
   /** Size of the viewport or the final render frame. */
   float2 size = {0, 0};
   float2 inv_size = {0, 0};
