@@ -297,3 +297,34 @@ Phase 1〜4 で採用した 9 件の最適化は、すべて恒久統合済み�
 - **glTF エクスポート・インポートの Tier 2 最適化**（`a7b9a445`）。CPython C API の最終 Neon 監査を経た `_bl_io_accel.gltf_traverse` を追加した。ソート済みスキーマ走査、ライブな list／dict への再入時の挙動一致、`"__dict__"` のインターン化、Python フォールバックに対応する。`encode_image.py` と `image.py` では、未変更の 8-bit RGB／RGBA PNG のチャンクを検証する（`IHDR` の CRC、非空の `IDAT`、EOF の `IEND`）。`library=` 付きのパス解決と `AUTO`／WebP のガードを備え、全 32 枚の PNG の全デコードを回避した。
   - `world_walkthrough/large`（7,814 オブジェクト）の対 Wave 5 ベースライン 3 反復中央値で、`glb_export` は 1097.98 → 744.75 ms（**−32.2%、1.47 倍速**）。SHA-256 `c7977198...` でビット単位の完全一致を確認し、全 32 枚で PNG のデコードを回避した。
 - **撤回ゲートで見送った Tier 2 実験**。 `uv_pack` の Loop 2（+4.1〜+4.8%、2 ループ連続で有意な改善がなく停止）、`readfile.cc` の ID カウント 1 パス化（約 0.08 ms のノイズ域）、`bmesh_decimate_collapse.cc` の quadric 並列化（+0.8%）はいずれもコード非採用。大幅改善に向け、それぞれ階層ブロードフェーズ、In-Place Main 差分、フラット配列 QEM を Tier 3 候補とした。
+
+## Wave 7（低リスク Tier 3 第 1 弾：SLIM・ABF++・Weighted Normal / カスタム法線・縦長ベイクマージン修正）
+
+**進捗ステータス**　`vrchat/world-performance` で 4 件を採用（バグ修正 1 件＋Tier 3 最適化 3 件）、1 件を撤回ゲートで差し戻し、1 件を Phase 0 実測に基づき保留。
+
+### 設計・安全監査と検証方針
+
+- 5 領域（I/O、Core/Undo/Depsgraph、Mesh/BVH/BMesh、UV/Bake/ImBuf、GPU/Draw/Render）の全変更箇所を横断監査し、`gpt-6.2-astra`（`high`）と一次ソースベースで事前協議してリスクの低い順に着手した。
+- **採用前の安全制御**：`filereader_zstd.cc` の並列先読みは Phase 0 実測（`world_walkthrough/large` 圧縮後 1.22 MB に対し再読込 302 ms）と Astra 所見から **DEFER** とした。SLIM の解析 SVD 置換および `texture_margin.cc` の Dial／in-place 並列 lookup は数値・互換副作用のため見送った。
+- 各バッチ完了直後に `gpt-6.2-astra` の先行レビューを実施し、`slim_parametrizer.cpp` の他チャート破棄、`MOD_weighted_normal.cc` の `--debug-fpe` オーバーフローと二重ソート、`linear_solver.cc` の微小 RHS 残差スケール床をビルド前に修正した。
+- **撤回ゲート**：`filter.cc`（`filter_extend_masked_frontier` の色評価並列化）は 4K m=64 で byte −4.2%・float +0.6%（ノイズ域）だったため切り戻した。
+- **入念テスト（全 75 エッジケース＋決定性＋回帰）**：単体テスト（34/34 OK）、75 ケース差分検証（Bake Margin 15/15、SLIM 15/15 完全一致、ABF++ 11/11 `≤1.8e-7`・128 三角形アンダーフロー円盤も完全一致、Weighted Normal／カスタム法線 34/34 完全一致）、並列決定性検証（2 連続実行で全 75 ケース完全一致）、`--debug-fpe`（単一三角形 `weight=100`）、`world_walkthrough/large` バックグラウンド回帰、`medium` Vulkan GUI 回帰をすべて通過した。
+
+### 採用コミットと 3 反復インターリーブ A/B 中央値
+
+計測値は Wave 6 デプロイベースライン → Wave 7 候補の順に示す。
+
+1. `84bee3cb`（バグ修正、`source/blender/render/intern/texture_margin.cc`）。`TextureMarginMap::grow_dijkstra` の近傍境界判定 `yy < w_` を `yy < h_` に修正し、縦長テクスチャ（`h > w`）の上半分で隣接面マージンのシードが欠落する不具合を解消した。正方形・横長テクスチャはビット単位で完全一致。
+2. `a78c2cde`（Tier 3、`intern/slim/`）。`uv_initializer.cpp` の列指向 `row(i) /= factor`（$O(V^2)$）を $O(\text{nnz})$ の直接 CSC 正規化へ置き換えた。`slim.cpp` から未使用の `OldL = L` コピーと毎反復の `A`/`At`/`IJV`/SpGEMM を撤去し、事前確保した下三角 CSC＋面単位スキャッタ配列と 1 回の `SimplicialLDLT::analyzePattern`（ピン時の `Dx`/`Dy` 再スケールを維持）へ刷新した。`F ≥ 2048` の大規模チャートではヤコビアン・`JacobiSVD`・エネルギー・フリップ限界計算を並列化（面順の決定論的加算）し、`MatrixTransfer::parametrize()` は有界同時実行でチャート並列化＋例外隔離した。
+   - `slim_single_16k` は 4159.57 → 1962.47 ms（**−52.8%、2.12 倍速**、ビット単位で完全一致）。
+   - `slim_multi_16charts` は 1383.94 → 181.53 ms（**−86.9%、7.62 倍速**、ビット単位で完全一致）。
+3. `ff74cc28`（Tier 3、`source/blender/modifiers/intern/MOD_weighted_normal.cc`、`source/blender/blenkernel/intern/mesh_normals.cc`、`BKE_mesh.hh`）。3 モードすべての面／コーナー値計算をスレッドローカルなスクラッチで並列化し（面ごとの `MEM_new`/`MEM_delete` を排除）、ワーカー単位の遅延逆べき乗キャッシュを導入して `--debug-fpe` 安全性を保った。局所タイがない頂点／ファンは全体ソートなしで並列ローカル集計し、局所タイや NaN がある場合のみ単一 `qsort` へフォールバックする。`mesh_normals.cc` のカスタム法線設定はシャープ辺収集とファン単位 `short2` エンコードを並列化し、構築済み `CornerNormalSpaceArray` の再利用経路（`normals_corner_custom_set_with_spaces`）を追加した。
+   - `wn_64k_area_angle_ks_vg` は 75.16 → 11.74 ms（**−84.4%、6.40 倍速**、ビット単位で完全一致）。
+   - `wn_64k_area_angle` は 62.62 → 12.47 ms（**−80.1%、5.02 倍速**、ビット単位で完全一致）。
+   - `wn_64k_area` は 27.42 → 18.82 ms（**−31.4%、1.46 倍速**、ビット単位で完全一致）。
+   - `wn_64k_angle` は 64.69 → 46.42 ms（**−28.2%、1.39 倍速**、ビット単位で完全一致）。
+   - `custom_normal_set_64k` は 38.05 → 33.82 ms（**−11.1%、1.13 倍速**、ビット単位で完全一致）。
+4. `dc51d84a`（Tier 3、`source/blender/geometry/intern/uv_parametrizer.cc`、`intern/eigen/intern/linear_solver.{h,cc}`）。ABF++ の反復ごとに頂点ホイール単位の除算不要 prefix/suffix サイン積キャッシュを構築して 12F 回のホイール走査を除去し、専用の固定 CSC 下三角 `SimplicialLDLT` ソルバ（`SymmetricCSCSolver`）を `(-M, -b)` に導入した。有限値・スケール対応の正ピボット・元の両側行列に対するスケール不変な正規化残差を検証し、不適合時は角度／乗数更新前に元の両側行列で `SparseLU` へフォールバックする。SLIM の変換・ライブ初期化・ライブ反復もチャートローカルなピン情報で並列化＋例外隔離した。
+   - `abf_suzanne_16k` は 3060.21 → 1066.92 ms（**−65.1%、2.87 倍速**）。
+   - `abf_grid_16k` は 898.11 → 452.49 ms（**−49.6%、1.98 倍速**）。
+   - 陰性対照 `conformal_control_16k` は 229.88 → 234.34 ms（+1.9%、ビット単位で完全一致）。
