@@ -120,3 +120,49 @@ Phase 1〜4 で採用した 9 件の `BLENDER_VRCHAT_OPT_*` 最適化は、す�
 | 4 | `BLENDER_VRCHAT_OPT_UV_CHART_PARALLEL` | 24 チャートの Conformal −32.4%、ABF++ −39.7% | UV: Add BLENDER_VRCHAT_OPT_UV_LSCM_CHOLESKY and BLENDER_VRCHAT_OPT_UV_CHART_PARALLEL |
 | 4 | `BLENDER_VRCHAT_OPT_BAKE_MARGIN_FRONTIER` | 2048×2048、margin=32、EXTEND のライトマップベイク −63.0% | ImBuf/Bake: Add BLENDER_VRCHAT_OPT_BAKE_MARGIN_FRONTIER for O(P+F) extend margin |
 | 4 | `BLENDER_VRCHAT_OPT_MIKKTSPACE_EDGE_PAIRING` | 130K 三角形の `calc_tangents` −22.3%〜−25.4% | MikkTSpace: Add BLENDER_VRCHAT_OPT_MIKKTSPACE_EDGE_PAIRING for linear welded-edge pairing |
+
+## Wave 2 (Phases 5–9: MCP / Rendering / Mesh / UV-Bake / I/O)
+
+**進捗ステータス**　実装・採否判定済み。
+
+採用した最適化はすべてデフォルトで有効。A/B テストやトラブルシューティングでは、対象の環境変数に `=0` を指定すると個別に無効にできる（例 `BLENDER_VRCHAT_OPT_MODE_SET_FAST_PATH=0`）。
+
+### Phase 5 — MCP の基本操作
+
+- `BLENDER_VRCHAT_OPT_MODE_SET_FAST_PATH`（`d2b000e8`）。EditMode で頂点の対応が変わらない場合の再マッピング（`bmesh_mesh_convert.cc`）と、対象外のメッシュの編集モード終了処理（`object_edit.cc`）を省く。不要な $O(N)$ 処理を除去し、`mode_set_20x` は最大 **−5.8%**。
+- `BLENDER_VRCHAT_OPT_DEG_RELATIONS_BUILD_FAST`（`b5c43e5f`）。Depsgraph の `begin_build` でハッシュテーブルの容量を事前確保し、既存 ID に対する `add_id_node` の再呼び出しを短絡する（`deg_builder_nodes.cc`）。再確保と重複処理を削減した。
+- `BLENDER_VRCHAT_OPT_EDITMESH_UNDO_REUSE`（`eaff531d`）。変更のないトポロジー配列を配列単位で暗黙共有し、変更のあった配列には `BArrayStore` を使う（`editmesh_undo.cc`）。`edit_undo_push_10x` は **−10.3%**、`edit_undo_10x` は **−2.4%**。Undo／Redo の結果は完全一致。
+
+### Phase 6 — レンダリングと動的 VRAM・RAM 管理
+
+- `BLENDER_VRCHAT_OPT_VK_DISCARD_PRESSURE_FLUSH`（`c4d88be6`）。Vulkan のステージングリソースの破棄をタイムラインで追跡し、実行時の RAM／VRAM 使用状況に応じて破棄待ちのリソースを解放する（`vk_texture.cc`、`vk_context.cc`、`vk_device_submission.cc`）。Vulkan の `vram_budget` でピーク RAM **−61.2%**（8,507 → 3,302 MB）、定常 RAM **−63.6%**、WDDM Shared Usage へのスピル **−85.7%**。
+- `BLENDER_VRCHAT_OPT_IMAGE_UPLOAD_DIRECT`、`BLENDER_VRCHAT_OPT_CLEAN_IMBUF_RELEASE`、`BLENDER_VRCHAT_OPT_IMAGE_VRAM_LRU`（`75c2d678`）。バイト画像のゼロコピーアップロードと `memcpy` の高速経路を追加する（`util_gpu.cc`、`colormanagement.cc`、`image_gpu.cc`）。RAM 逼迫時に単独所有の未編集 `ImBuf` を解放し、VRAM はミップレベルとブロックサイズを考慮して LRU で退避する。`image_upload_8x2k` は **−32.6%（OpenGL）／−73.6%（Vulkan）**。
+- `BLENDER_VRCHAT_OPT_EEVEE_PLANAR_PROBE_FRUSTUM`（`7366723f`）。EEVEE の平面反射プローブを保守的な視錐台判定でカリングする（`eevee_lightprobe_planar.cc`）。視錐台外にプローブが 4 個あるケースで **−16.5%（OpenGL）／−36.9%（Vulkan）**。ピクセルは完全一致（`max_abs_diff = 0`、`SSIM = 1.0`）。
+
+### Phase 7 — メッシュとモディファイア
+
+- `BLENDER_VRCHAT_OPT_BOOLEAN_EXACT_PLANE_FILTER`（`15cbaa6d`）。`tti_above` に Burnikel–Funke–Seel の浮動小数点による向き判定フィルターを追加し、非交差ペアを事前に除外して、`INONE` のみの空の CDT 処理を省く（`mesh_intersect.cc`）。`boolean_exact_16k` は **−12.5%**。形状と要素数は完全一致。
+
+### Phase 8 — UV とベイク
+
+- `BLENDER_VRCHAT_OPT_UV_PACK_FAST_SEARCH`（`bf11878c`）。向きごとの頂点と AABB をキャッシュし、行区間ごとの三角形の下界を使って探索候補を保守的に絞る（`uv_pack.cc`）。`world_walkthrough/large` の `pack_merge_false` は **−79.8%**。UV 差分は `0.0`、ベイクはビット単位で一致。
+- `BLENDER_VRCHAT_OPT_UV_SLIM_SYMBOLIC_REUSE`（`46a62c41`）。SLIM ソルバーの反復間で `SimplicialLDLT` のシンボリック解析を再利用する（`intern/slim/intern/slim.cpp`）。`uv_unwrap_slim_4k` は **−15.6%**。UV 差分は `0.0` でビット単位で一致。
+- `BLENDER_VRCHAT_OPT_UV_SMART_PROJECT_FAST`（`c17d403d`）。`smart_uv_project_calculate_project_normals` で内積の最大値を差分更新し、処理対象の面リストを詰める（`uvedit_unwrap_ops.cc`）。`uv_smart_project_16k` は **−15.1%**。UV 差分は `0.0` でビット単位で一致。
+- `BLENDER_VRCHAT_OPT_BAKE_IMAGE_INDEX`（`bef1bd2a`）。`RE_bake_pixels_populate` でマテリアルに対応するベイク先画像の ID を事前に索引化する（`bake.cc`）。三角形ごとの画像探索を $O(T \cdot I)$ から $O(T)$ に削減し、ベイク結果は完全一致。
+
+### Phase 9 — glTF・FBX の入出力
+
+- `BLENDER_VRCHAT_OPT_FBX_EXPORT_FAST`（`8ed2e8e8`）。`dupli_list_gen` の $O(I \cdot N)$ 走査を、更新時に無効化する `DupliIndex` に置き換え、一時メッシュをまとめて解放する（`io_scene_fbx/`）。`world_walkthrough/large` の FBX エクスポートは **72.59 s → 2.90 s（−96.0%、25 倍速）**。出力はバイト単位で一致。
+- `BLENDER_VRCHAT_OPT_GLTF_IO_FAST`（`b4ef3dfc`）。スキーマ走査とルート要素のインデックスマップ、JSON 補正の高速経路を導入し、インポート時の不要な一時オブジェクト生成を省く（`io_scene_gltf2/`）。`io_textures` の GLB エクスポートは **12.26 s → 5.23 s（−57.3%）**、データを含む GLB のインポートは **53.64 s → 9.69 s（−81.9%）**。GLB はバイト単位で一致し、デコード後のテクスチャも全 32 枚が一致。
+
+### Rejected / Reverted Wave 2 Experiments
+
+以下の 5 件は A/B 実測に基づき実装を撤回した。
+
+| 候補フラグ | 対象ファイル | 撤回理由 |
+| --- | --- | --- |
+| `BLENDER_VRCHAT_OPT_SELECT_ALL_FAST_PATH` | `deg_eval.cc` | `OBJECT_BASE_FLAGS` の直列処理は TBB の並列処理に比べて +7.5%。 |
+| `BLENDER_VRCHAT_OPT_OPENGL_RENDER_POOL` | `render_opengl.cc` | OpenGL の EEVEE で +32.6%。Workbench と Vulkan でも改善なし。 |
+| `BLENDER_VRCHAT_OPT_DECIMATE_QEM_REUSE` | `bmesh_decimate_collapse.cc` | 処理時間 +4.4%、出力の面数に 1 面の差が生じた。 |
+| `BLENDER_VRCHAT_OPT_WELD_RADIUS_GRID` | `bmo_removedoubles.cc` | 64K の混合メッシュでフラットな KD 木に比べて +3.9%。 |
+| `BLENDER_VRCHAT_OPT_NORMALS_CORNER_ADJACENCY` | `mesh_normals.cc` | n-gon の事前走査により、四角形のみのメッシュで +6.1%。 |
