@@ -6,6 +6,9 @@
  * \ingroup gpu
  */
 
+#include <cstdlib>
+#include <cstring>
+
 #include "GPU_capabilities.hh"
 
 /* vk_common needs to be included first to ensure win32 vulkan API is fully initialized, before
@@ -30,6 +33,14 @@
 #include "BKE_global.hh"
 
 namespace blender::gpu {
+
+void vk_texture_staging_pressure_check(VKContext &context, uint64_t bytes);
+
+static bool vk_discard_pressure_flush_enabled()
+{
+  const char *env = std::getenv("BLENDER_VRCHAT_OPT_VK_DISCARD_PRESSURE_FLUSH");
+  return !(env && std::strcmp(env, "0") == 0);
+}
 
 static VkImageAspectFlags to_vk_image_aspect_single_bit(const VkImageAspectFlags format,
                                                         bool stencil)
@@ -527,6 +538,12 @@ void VKTexture::update_sub(int mip,
 
   context.render_graph().add_node(copy_buffer_to_image);
   has_data_ = true;
+
+  if (data && vk_discard_pressure_flush_enabled()) {
+    /* Put this upload on the submitted timeline before a possible blocking flush. */
+    staging_buffer.free();
+    vk_texture_staging_pressure_check(context, device_memory_size);
+  }
 }
 
 void VKTexture::update_sub(int mip,

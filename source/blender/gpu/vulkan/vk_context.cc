@@ -6,9 +6,15 @@
  * \ingroup gpu
  */
 
+#include <algorithm>
+#include <mutex>
+#include <unordered_map>
+#include <utility>
+
 #include "DNA_userdef_types.h"
 
 #include "GPU_debug.hh"
+#include "GPU_memory_budget.hh"
 
 #include "gpu_capabilities_private.hh"
 
@@ -24,6 +30,61 @@
 #include "vk_vertex_attribute_object.hh"
 
 namespace blender::gpu {
+
+struct StagingBytes {
+  uint64_t unsubmitted_bytes = 0;
+  Vector<std::pair<TimelineValue, uint64_t>> submitted_batches;
+
+  void prune(const TimelineValue finished)
+  {
+    submitted_batches.remove_if([&](const auto &batch) { return batch.first <= finished; });
+  }
+};
+
+static std::mutex staging_bytes_mutex;
+static std::unordered_map<VKContext *, StagingBytes> staging_bytes_by_context;
+
+void vk_texture_staging_pressure_check(VKContext &context, uint64_t bytes)
+{
+  const TimelineValue finished = VKBackend::get().device.submission_finished_timeline_get();
+  uint64_t pending;
+  {
+    std::scoped_lock lock(staging_bytes_mutex);
+    StagingBytes &entry = staging_bytes_by_context[&context];
+    entry.unsubmitted_bytes += bytes;
+    entry.prune(finished);
+    pending = entry.unsubmitted_bytes;
+    for (const auto &batch : entry.submitted_batches) {
+      pending += batch.second;
+    }
+  }
+
+  if (context.has_active_framebuffer() && context.active_framebuffer_get()->is_rendering()) {
+    return;
+  }
+
+  const GPUMemoryBudget ram = GPU_memory_budget_query_system();
+  const GPUMemoryBudget vram = GPU_memory_budget_query();
+  const bool vram_pressure = vram.valid && vram.headroom_bytes < vram.budget_bytes / 4;
+  if (ram.valid) {
+    const uint64_t headroom = std::min(ram.headroom_bytes, ram.budget_bytes);
+    const uint64_t threshold = std::max<uint64_t>(1, headroom / (vram_pressure ? 64 : 32));
+    if (pending < threshold) {
+      return;
+    }
+  }
+  else if (!vram_pressure) {
+    return;
+  }
+
+  context.finish();
+}
+
+static void staging_bytes_clear(VKContext &context)
+{
+  std::scoped_lock lock(staging_bytes_mutex);
+  staging_bytes_by_context.erase(&context);
+}
 
 VKContext::VKContext(GHOST_IWindow *ghost_window, GHOST_IContext *ghost_context)
     : push_constants_pool(VKBufferPool("PushConstants",
@@ -49,6 +110,7 @@ VKContext::VKContext(GHOST_IWindow *ghost_window, GHOST_IContext *ghost_context)
 
 VKContext::~VKContext()
 {
+  staging_bytes_clear(*this);
   if (surface_texture_) {
     back_left->attachment_remove(GPU_FB_COLOR_ATTACHMENT0);
     front_left->attachment_remove(GPU_FB_COLOR_ATTACHMENT0);
@@ -190,6 +252,20 @@ TimelineValue VKContext::flush_render_graph(RenderGraphFlushFlags flags,
       wait_semaphore,
       signal_semaphore,
       signal_fence);
+  {
+    std::scoped_lock lock(staging_bytes_mutex);
+    const auto it = staging_bytes_by_context.find(this);
+    if (it != staging_bytes_by_context.end()) {
+      StagingBytes &entry = it->second;
+      if (bool(flags & RenderGraphFlushFlags::WAIT_FOR_COMPLETION)) {
+        entry.prune(timeline);
+      }
+      else if (entry.unsubmitted_bytes > 0) {
+        entry.submitted_batches.append({timeline, entry.unsubmitted_bytes});
+      }
+      entry.unsubmitted_bytes = 0;
+    }
+  }
   render_graph_.reset();
   streaming_buffers_.clear();
   if (bool(flags & RenderGraphFlushFlags::RENEW_RENDER_GRAPH)) {
