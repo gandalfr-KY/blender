@@ -166,3 +166,37 @@ Phase 1〜4 で採用した 9 件の `BLENDER_VRCHAT_OPT_*` 最適化は、す�
 | `BLENDER_VRCHAT_OPT_DECIMATE_QEM_REUSE` | `bmesh_decimate_collapse.cc` | 処理時間 +4.4%、出力の面数に 1 面の差が生じた。 |
 | `BLENDER_VRCHAT_OPT_WELD_RADIUS_GRID` | `bmo_removedoubles.cc` | 64K の混合メッシュでフラットな KD 木に比べて +3.9%。 |
 | `BLENDER_VRCHAT_OPT_NORMALS_CORNER_ADJACENCY` | `mesh_normals.cc` | n-gon の事前走査により、四角形のみのメッシュで +6.1%。 |
+
+
+## Wave 3 (Core / Mesh / UV / GPU)
+
+**進捗ステータス**　`vrchat/world-performance` で 10 件を採用、2 件を撤回、1 件を保留。
+
+採用した最適化はすべてデフォルトで有効。A/B テストやトラブルシューティングでは、対象の環境変数に `=0` を指定すると個別に無効にできる（例 `BLENDER_VRCHAT_OPT_KDTREE_FAST_BALANCE=0`）。
+
+### 基盤データ構造と Undo
+
+- `BLENDER_VRCHAT_OPT_KDTREE_FAST_BALANCE`（`a42236af`、`source/blender/blenlib/BLI_kdtree.hh`）。従来の同値要素の順序を維持しつつ、`std::nth_element` を使い、4,096 要素以上で木の構築を並列化する。100K ランダム点は 13.29 → 2.84 ms（**−78.6%、4.7 倍速**）、100K 均一格子は 12.49 → 3.84 ms（**−69.3%、3.3 倍速**）、`remove_doubles_64k` は **−3.2%**。結果は完全一致。
+- `BLENDER_VRCHAT_OPT_UNIQUENAME_LINEAR`（`53e11e98`、`source/blender/blenlib/intern/string_utils.cc`）。名前が衝突しなければメモリ確保なしで走査し、衝突時は 1 回の走査で `Set<StringRef>` を構築する。従来の UTF-8 切り詰めと接尾辞生成を再利用する。同名のモディファイア 3,000 個で 27,891.77 → 8,270.54 ms（**−70.3%、3.4 倍速**）。結果は完全一致。
+- `BLENDER_VRCHAT_OPT_ID_SORT_BSEARCH`（`d3345dba`、`source/blender/blenkernel/intern/lib_id.cc`）。同一ライブラリの末尾に追加できる場合は高速経路を使い、ソート済みの 512 要素ブロックは `std::upper_bound` で二分探索する。メッシュ ID 3,000 件で 71.95 → 43.52 ms（**−39.5%**）。結果は完全一致。
+- `BLENDER_VRCHAT_OPT_MEMFILE_CHUNK_FAST`（`22a02226`、`source/blender/blenloader/intern/undofile.cc`）。スレッドセーフでないローカル `static` をリーダーごとの `MemFileReader` カーソルに置き換え、前方シークで現在位置を再利用する。グローバル Undo の MemFile 読み込みは 1,249.86 → 1,235.97 ms（**−1.1%**）。結果は完全一致。
+
+### メッシュとモディファイア
+
+- `BLENDER_VRCHAT_OPT_BVH_PACKED_TRAVERSAL`（`ca740eb1`、`source/blender/blenlib/intern/BLI_kdopbvh.cc`）。兄弟ノードを連続した `BVHPackedNode` に配置し、AABB の境界値 6 個を各ノードに直接格納する。`update_node`／`update_tree` で対応スロットを更新する。50K の最近傍探索は 470.86 → 390.38 ms（**−17.1%**）、50K のレイキャストは 85.44 → 76.53 ms（**−10.4%**）、10K の範囲探索は 142.38 → 128.89 ms（**−9.5%**）。保存した `.blend` はビット単位で一致（`d86bee2ea86a77de`）。
+- `BLENDER_VRCHAT_OPT_SOLIDIFY_COLLAPSE_ADJACENCY`（`d7d5d151`、`source/blender/modifiers/intern/MOD_solidify_nonmanifold.cc`）。連結成分ごとの接続リストを必要に応じて構築し、$O(1)$ で連結する。Union-Find の経路半減を使い、最後にフラットな再マッピングを復元する。16K の非多様体メッシュで 336.30 → 92.84 ms（**−72.4%、3.6 倍速**）。保存した `.blend` はビット単位で一致（`20b5a86dbb4678fd`）。
+- `BLENDER_VRCHAT_OPT_WEIGHTED_NORMAL_LOCAL_SORT`（`dbd7942e`、`source/blender/modifiers/intern/MOD_weighted_normal.cc`）。単調な区間では `std::sort` を省き、頂点グループへの所属を頂点ごとにキャッシュする。`!keep_sharp` では恒等対応の `corner_space_indices` の確保を省く。頂点グループ付きの 64K メッシュで 168.49 → 162.10 ms（**−3.8%**）。ビット単位で一致（`5e410286773a9e54`）。
+
+### UV と GPU
+
+- `BLENDER_VRCHAT_OPT_UV_OVERLAP_INDEX`（`93befce7`、`source/blender/geometry/intern/uv_pack.cc`）。`merge_overlap=True` で 32 アイランド以上の場合に AABB 空間インデックスを使い、降順のマージ順序と厳密な三角形の重なり判定を維持する。4,000 アイランドで 99.47 → 82.08 ms（**−17.5%**）。ビット単位で一致（`cdfec278b8dd6ec4`）。
+- `BLENDER_VRCHAT_OPT_UV_ABF_SYMBOLIC_REUSE`（`768c0150`、`source/blender/geometry/intern/uv_parametrizer.cc`）。チャートごとに Eigen `SparseLU` のシンボリック分解を ABF++ の反復間で再利用する。曲面を持つ 16K 面の Suzanne の ABF++ 展開で 316.52 → 276.29 ms（**−12.7%**）。結果は完全一致。
+- `BLENDER_VRCHAT_OPT_GL_UPLOAD_ROW_LENGTH`（`c6e2c443`、`source/blender/gpu/opengl/gl_texture.cc`）。行ストライドのある OpenGL の 2D／2D 配列テクスチャの転送に `GL_UNPACK_ROW_LENGTH` を使い、CPU 側の一時バッファ確保と行ごとの `memcpy` を省く。処理終了時に設定値を `0` に戻す。ピクセルは完全一致（`max_abs_diff = 0`、`SSIM = 1.0`）。処理時間の A/B 値は未記載。
+
+### Reverted / Deferred Wave 3 Experiments
+
+| 候補フラグ | 対象ファイル | 採否と理由 |
+| --- | --- | --- |
+| `BLENDER_VRCHAT_OPT_BAKE_MARGIN_BUCKETS` | `texture_margin.cc` | 撤回。バイナリヒープの等距離要素の処理順を維持するため、実際の複数アイランド UV マップでは従来経路への切り戻しが必要となり、処理時間は +1.0%。 |
+| `BLENDER_VRCHAT_OPT_EEVEE_LIGHT_DEPTH_SORT` | `eevee_light.cc`、`eevee_light_culling.bsl.hh` | 撤回。250 ライトで A/B を交互に実行した結果は計測ノイズの範囲（Vulkan +0.7%、OpenGL −1.3%）。256 レーンのタイル単位の順位付けループはバリア 1 回で済み、ビトニックソートは 36 回を要する。 |
+| `BLENDER_VRCHAT_OPT_EEVEE_SHADOW_CASTER_BROADPHASE` | `eevee_shadow_tag_usage_*.glsl` | 保留。頂点シェーダーのシャドウタグ付けが GPU 上で確定した境界を読むため、描画コマンドの契約を広範囲に変更する必要がある。 |
