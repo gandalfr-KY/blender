@@ -16,6 +16,9 @@
 #  include <memory>
 #  include <numeric>
 
+#  include <cstdlib>
+#  include <cstring>
+
 #  include "BLI_array.hh"
 #  include "BLI_assert.h"
 #  include "BLI_delaunay_2d.hh"
@@ -1065,26 +1068,59 @@ static inline mpq3 tti_interp(
   return a - alpha * ab;
 }
 
+static bool use_exact_plane_filter()
+{
+  static const bool enabled = [] {
+    const char *env = std::getenv("BLENDER_VRCHAT_OPT_BOOLEAN_EXACT_PLANE_FILTER");
+    return !(env && std::strcmp(env, "0") == 0);
+  }();
+  return enabled;
+}
+
+static int filter_tti_above(const Vert *a, const Vert *b, const Vert *c, const Vert *d)
+{
+  const double3 abs_co = math::max(math::max(math::abs(a->co), math::abs(b->co)),
+                                   math::max(math::abs(c->co), math::abs(d->co)));
+  const double max_co = std::max(1.0, std::max({abs_co.x, abs_co.y, abs_co.z}));
+  /* Each difference has index 2, the cross product has index 6, and the
+   * three-term dot product has index 11. The six absolute triple products
+   * are each bounded by (2 * max_co)^3. Use index 16 to cover rounding in
+   * the bound itself. The floor max_co >= 1 also makes the bound dominate
+   * absolute underflow errors, including errors amplified by later products. */
+  const double bound = (48.0 * 16.0 * DBL_EPSILON * max_co) * max_co * max_co;
+  const double det = math::dot(d->co - a->co, math::cross(b->co - a->co, c->co - a->co));
+  if (std::isfinite(det) && std::abs(det) > bound) {
+    return det > 0.0 ? 1 : -1;
+  }
+  return 0;
+}
+
 /**
  * Return +1, 0, -1 as a + ad is above, on, or below the oriented plane containing a, b, c in CCW
  * order. This is the same as -oriented(a, b, c, a + ad), but uses fewer arithmetic operations.
- * TODO: change arguments to `const Vert *` and use floating filters.
  * The ba, ca, n, and dotbuf arguments are used as temporaries; declaring them
  * in the caller can avoid many allocations and frees of mpq3 and mpq_class structures.
  */
-static inline int tti_above(const mpq3 &a,
-                            const mpq3 &b,
-                            const mpq3 &c,
+static inline int tti_above(const Vert *a,
+                            const Vert *b,
+                            const Vert *c,
+                            const Vert *d,
                             const mpq3 &ad,
+                            const bool use_filter,
                             mpq3 &ba,
                             mpq3 &ca,
                             mpq3 &n,
                             mpq3 &dotbuf)
 {
-  ba = b;
-  ba -= a;
-  ca = c;
-  ca -= a;
+  if (use_filter) {
+    if (const int sign = filter_tti_above(a, b, c, d)) {
+      return sign;
+    }
+  }
+  ba = b->co_exact;
+  ba -= a->co_exact;
+  ca = c->co_exact;
+  ca -= a->co_exact;
 
   n.x = ba.y * ca.z - ba.z * ca.y;
   n.y = ba.z * ca.x - ba.x * ca.z;
@@ -1106,15 +1142,22 @@ static inline int tti_above(const mpq3 &a,
  *   of the plane and at least one of q1 and r1 are off the plane.
  * Similarly for p2, q2, r2 with respect to the first triangle's plane.
  */
-static ITT_value itt_canon2(const mpq3 &p1,
-                            const mpq3 &q1,
-                            const mpq3 &r1,
-                            const mpq3 &p2,
-                            const mpq3 &q2,
-                            const mpq3 &r2,
+static ITT_value itt_canon2(const Vert *vp1,
+                            const Vert *vq1,
+                            const Vert *vr1,
+                            const Vert *vp2,
+                            const Vert *vq2,
+                            const Vert *vr2,
                             const mpq3 &n1,
                             const mpq3 &n2)
 {
+  const mpq3 &p1 = vp1->co_exact;
+  const mpq3 &q1 = vq1->co_exact;
+  const mpq3 &r1 = vr1->co_exact;
+  const mpq3 &p2 = vp2->co_exact;
+  const mpq3 &q2 = vq2->co_exact;
+  const mpq3 &r2 = vr2->co_exact;
+  const bool use_filter = use_exact_plane_filter();
   constexpr int dbg_level = 0;
   if (dbg_level > 0) {
     std::cout << "\ntri_tri_intersect_canon:\n";
@@ -1137,11 +1180,11 @@ static ITT_value itt_canon2(const mpq3 &p1,
   mpq3 buf[4];
   bool no_overlap = false;
   /* Top test in classification tree. */
-  if (tti_above(p1, q1, r2, p1p2, buf[0], buf[1], buf[2], buf[3]) > 0) {
+  if (tti_above(vp1, vq1, vr2, vp2, p1p2, use_filter, buf[0], buf[1], buf[2], buf[3]) > 0) {
     /* Middle right test in classification tree. */
-    if (tti_above(p1, r1, r2, p1p2, buf[0], buf[1], buf[2], buf[3]) <= 0) {
+    if (tti_above(vp1, vr1, vr2, vp2, p1p2, use_filter, buf[0], buf[1], buf[2], buf[3]) <= 0) {
       /* Bottom right test in classification tree. */
-      if (tti_above(p1, r1, q2, p1p2, buf[0], buf[1], buf[2], buf[3]) > 0) {
+      if (tti_above(vp1, vr1, vq2, vp2, p1p2, use_filter, buf[0], buf[1], buf[2], buf[3]) > 0) {
         /* Overlap is [k [i l] j]. */
         if (dbg_level > 0) {
           std::cout << "overlap [k [i l] j]\n";
@@ -1170,7 +1213,7 @@ static ITT_value itt_canon2(const mpq3 &p1,
   }
   else {
     /* Middle left test in classification tree. */
-    if (tti_above(p1, q1, q2, p1p2, buf[0], buf[1], buf[2], buf[3]) < 0) {
+    if (tti_above(vp1, vq1, vq2, vp2, p1p2, use_filter, buf[0], buf[1], buf[2], buf[3]) < 0) {
       /* No overlap: [i j] [k l]. */
       if (dbg_level > 0) {
         std::cout << "no overlap: [i j] [k l]\n";
@@ -1179,7 +1222,7 @@ static ITT_value itt_canon2(const mpq3 &p1,
     }
     else {
       /* Bottom left test in classification tree. */
-      if (tti_above(p1, r1, q2, p1p2, buf[0], buf[1], buf[2], buf[3]) >= 0) {
+      if (tti_above(vp1, vr1, vq2, vp2, p1p2, use_filter, buf[0], buf[1], buf[2], buf[3]) >= 0) {
         /* Overlap is [k [i j] l]. */
         if (dbg_level > 0) {
           std::cout << "overlap [k [i j] l]\n";
@@ -1216,12 +1259,12 @@ static ITT_value itt_canon2(const mpq3 &p1,
 
 /* Helper function for intersect_tri_tri. Arguments have been canonicalized for triangle 1. */
 
-static ITT_value itt_canon1(const mpq3 &p1,
-                            const mpq3 &q1,
-                            const mpq3 &r1,
-                            const mpq3 &p2,
-                            const mpq3 &q2,
-                            const mpq3 &r2,
+static ITT_value itt_canon1(const Vert *vp1,
+                            const Vert *vq1,
+                            const Vert *vr1,
+                            const Vert *vp2,
+                            const Vert *vq2,
+                            const Vert *vr2,
                             const mpq3 &n1,
                             const mpq3 &n2,
                             int sp2,
@@ -1231,39 +1274,39 @@ static ITT_value itt_canon1(const mpq3 &p1,
   constexpr int dbg_level = 0;
   if (sp2 > 0) {
     if (sq2 > 0) {
-      return itt_canon2(p1, r1, q1, r2, p2, q2, n1, n2);
+      return itt_canon2(vp1, vr1, vq1, vr2, vp2, vq2, n1, n2);
     }
     if (sr2 > 0) {
-      return itt_canon2(p1, r1, q1, q2, r2, p2, n1, n2);
+      return itt_canon2(vp1, vr1, vq1, vq2, vr2, vp2, n1, n2);
     }
-    return itt_canon2(p1, q1, r1, p2, q2, r2, n1, n2);
+    return itt_canon2(vp1, vq1, vr1, vp2, vq2, vr2, n1, n2);
   }
   if (sp2 < 0) {
     if (sq2 < 0) {
-      return itt_canon2(p1, q1, r1, r2, p2, q2, n1, n2);
+      return itt_canon2(vp1, vq1, vr1, vr2, vp2, vq2, n1, n2);
     }
     if (sr2 < 0) {
-      return itt_canon2(p1, q1, r1, q2, r2, p2, n1, n2);
+      return itt_canon2(vp1, vq1, vr1, vq2, vr2, vp2, n1, n2);
     }
-    return itt_canon2(p1, r1, q1, p2, q2, r2, n1, n2);
+    return itt_canon2(vp1, vr1, vq1, vp2, vq2, vr2, n1, n2);
   }
   if (sq2 < 0) {
     if (sr2 >= 0) {
-      return itt_canon2(p1, r1, q1, q2, r2, p2, n1, n2);
+      return itt_canon2(vp1, vr1, vq1, vq2, vr2, vp2, n1, n2);
     }
-    return itt_canon2(p1, q1, r1, p2, q2, r2, n1, n2);
+    return itt_canon2(vp1, vq1, vr1, vp2, vq2, vr2, n1, n2);
   }
   if (sq2 > 0) {
     if (sr2 > 0) {
-      return itt_canon2(p1, r1, q1, p2, q2, r2, n1, n2);
+      return itt_canon2(vp1, vr1, vq1, vp2, vq2, vr2, n1, n2);
     }
-    return itt_canon2(p1, q1, r1, q2, r2, p2, n1, n2);
+    return itt_canon2(vp1, vq1, vr1, vq2, vr2, vp2, n1, n2);
   }
   if (sr2 > 0) {
-    return itt_canon2(p1, q1, r1, r2, p2, q2, n1, n2);
+    return itt_canon2(vp1, vq1, vr1, vr2, vp2, vq2, n1, n2);
   }
   if (sr2 < 0) {
-    return itt_canon2(p1, r1, q1, r2, p2, q2, n1, n2);
+    return itt_canon2(vp1, vr1, vq1, vr2, vp2, vq2, n1, n2);
   }
   if (dbg_level > 0) {
     std::cout << "triangles are co-planar\n";
@@ -1423,49 +1466,49 @@ static ITT_value intersect_tri_tri(const IMesh &tm, int t1, int t2)
   ITT_value ans;
   if (sp1 > 0) {
     if (sq1 > 0) {
-      ans = itt_canon1(r1, p1, q1, p2, r2, q2, n1, n2, sp2, sr2, sq2);
+      ans = itt_canon1(vr1, vp1, vq1, vp2, vr2, vq2, n1, n2, sp2, sr2, sq2);
     }
     else if (sr1 > 0) {
-      ans = itt_canon1(q1, r1, p1, p2, r2, q2, n1, n2, sp2, sr2, sq2);
+      ans = itt_canon1(vq1, vr1, vp1, vp2, vr2, vq2, n1, n2, sp2, sr2, sq2);
     }
     else {
-      ans = itt_canon1(p1, q1, r1, p2, q2, r2, n1, n2, sp2, sq2, sr2);
+      ans = itt_canon1(vp1, vq1, vr1, vp2, vq2, vr2, n1, n2, sp2, sq2, sr2);
     }
   }
   else if (sp1 < 0) {
     if (sq1 < 0) {
-      ans = itt_canon1(r1, p1, q1, p2, q2, r2, n1, n2, sp2, sq2, sr2);
+      ans = itt_canon1(vr1, vp1, vq1, vp2, vq2, vr2, n1, n2, sp2, sq2, sr2);
     }
     else if (sr1 < 0) {
-      ans = itt_canon1(q1, r1, p1, p2, q2, r2, n1, n2, sp2, sq2, sr2);
+      ans = itt_canon1(vq1, vr1, vp1, vp2, vq2, vr2, n1, n2, sp2, sq2, sr2);
     }
     else {
-      ans = itt_canon1(p1, q1, r1, p2, r2, q2, n1, n2, sp2, sr2, sq2);
+      ans = itt_canon1(vp1, vq1, vr1, vp2, vr2, vq2, n1, n2, sp2, sr2, sq2);
     }
   }
   else {
     if (sq1 < 0) {
       if (sr1 >= 0) {
-        ans = itt_canon1(q1, r1, p1, p2, r2, q2, n1, n2, sp2, sr2, sq2);
+        ans = itt_canon1(vq1, vr1, vp1, vp2, vr2, vq2, n1, n2, sp2, sr2, sq2);
       }
       else {
-        ans = itt_canon1(p1, q1, r1, p2, q2, r2, n1, n2, sp2, sq2, sr2);
+        ans = itt_canon1(vp1, vq1, vr1, vp2, vq2, vr2, n1, n2, sp2, sq2, sr2);
       }
     }
     else if (sq1 > 0) {
       if (sr1 > 0) {
-        ans = itt_canon1(p1, q1, r1, p2, r2, q2, n1, n2, sp2, sr2, sq2);
+        ans = itt_canon1(vp1, vq1, vr1, vp2, vr2, vq2, n1, n2, sp2, sr2, sq2);
       }
       else {
-        ans = itt_canon1(q1, r1, p1, p2, q2, r2, n1, n2, sp2, sq2, sr2);
+        ans = itt_canon1(vq1, vr1, vp1, vp2, vq2, vr2, n1, n2, sp2, sq2, sr2);
       }
     }
     else {
       if (sr1 > 0) {
-        ans = itt_canon1(r1, p1, q1, p2, q2, r2, n1, n2, sp2, sq2, sr2);
+        ans = itt_canon1(vr1, vp1, vq1, vp2, vq2, vr2, n1, n2, sp2, sq2, sr2);
       }
       else if (sr1 < 0) {
-        ans = itt_canon1(r1, p1, q1, p2, r2, q2, n1, n2, sp2, sr2, sq2);
+        ans = itt_canon1(vr1, vp1, vq1, vp2, vr2, vq2, n1, n2, sp2, sr2, sq2);
       }
       else {
         if (dbg_level > 0) {
@@ -2435,6 +2478,46 @@ static void calc_overlap_itts(Map<std::pair<int, int>, ITT_value> &itt_map,
       data.intersect_pairs.append(key);
     }
   }
+  Array<bool> needs_plane(tm.face_size(), false);
+  if (use_exact_plane_filter()) {
+    Array<bool> rejected(data.intersect_pairs.size());
+    auto same_side = [](const Face &points, const Face &plane) {
+      const int first = filter_tti_above(plane[0], plane[1], plane[2], points[0]);
+      return first != 0 && first == filter_tti_above(plane[0], plane[1], plane[2], points[1]) &&
+             first == filter_tti_above(plane[0], plane[1], plane[2], points[2]);
+    };
+    threading::parallel_for(rejected.index_range(), 1024, [&](const IndexRange range) {
+      for (const int i : range) {
+        const auto [a, b] = data.intersect_pairs[i];
+        rejected[i] = same_side(*tm.face(a), *tm.face(b)) || same_side(*tm.face(b), *tm.face(a));
+      }
+    });
+    int surviving = 0;
+    for (const int i : rejected.index_range()) {
+      const auto pair = data.intersect_pairs[i];
+      if (rejected[i]) {
+        itt_map.add_overwrite(pair, ITT_value(INONE));
+      }
+      else {
+        needs_plane[pair.first] = needs_plane[pair.second] = true;
+        data.intersect_pairs[surviving++] = pair;
+      }
+    }
+    data.intersect_pairs.resize(surviving);
+  }
+  else {
+    for (const auto &[a, b] : data.intersect_pairs) {
+      needs_plane[a] = needs_plane[b] = true;
+    }
+  }
+  threading::parallel_for(tm.face_index_range(), 1024, [&](const IndexRange range) {
+    for (const int t : range) {
+      if (needs_plane[t]) {
+        tm.face(t)->populate_plane(true);
+      }
+    }
+  });
+
   int tot_intersect_pairs = data.intersect_pairs.size();
   TaskParallelSettings settings;
   BLI_parallel_range_settings_defaults(&settings);
@@ -2493,6 +2576,7 @@ static void calc_subdivided_non_cluster_tris(Array<IMesh> &r_tri_subdivided,
   }
   int overlap_tri_range_num = overlap_tri_range.size();
   Array<CDT_data> cd_data(overlap_tri_range_num);
+  const bool use_filter = use_exact_plane_filter();
   int grain_size = 64;
   threading::parallel_for(overlap_tri_range.index_range(), grain_size, [&](IndexRange range) {
     for (int otr_index : range) {
@@ -2503,7 +2587,14 @@ static void calc_subdivided_non_cluster_tris(Array<IMesh> &r_tri_subdivided,
                   << " len=" << otr.len << "\n";
       }
       constexpr int inline_capacity = 100;
-      Vector<ITT_value, inline_capacity> itts(otr.len);
+      Vector<ITT_value, inline_capacity> itts;
+      if (use_filter) {
+        /* A fully rejected overlap range may have no exact plane for CDT. */
+        itts.reserve(otr.len);
+      }
+      else {
+        itts.resize(otr.len);
+      }
       for (int j = otr.overlap_start; j < otr.overlap_start + otr.len; ++j) {
         int t_other = overlap[j].indexB;
         std::pair<int, int> key = canon_int_pair(t, t_other);
@@ -2901,16 +2992,9 @@ IMesh trimesh_nary_intersect(const IMesh &tm_in,
   Array<IMesh> tri_subdivided(tm_clean->face_size(), NoInitialization());
   threading::parallel_for(tm_clean->face_index_range(), 1024, [&](IndexRange range) {
     for (int t : range) {
-      if (tri_ov.first_overlap_index(t) != -1) {
-        tm_clean->face(t)->populate_plane(true);
-      }
       new (static_cast<void *>(&tri_subdivided[t])) IMesh;
     }
   });
-#  ifdef PERFDEBUG
-  double plane_populate = BLI_time_now_seconds();
-  std::cout << "planes populated, time = " << plane_populate - overlap_time << "\n";
-#  endif
   /* itt_map((a,b)) will hold the intersection value resulting from intersecting
    * triangles with indices a and b, where a < b. */
   Map<std::pair<int, int>, ITT_value> itt_map;
@@ -2918,7 +3002,7 @@ IMesh trimesh_nary_intersect(const IMesh &tm_in,
   calc_overlap_itts(itt_map, *tm_clean, tri_ov, arena);
 #  ifdef PERFDEBUG
   double itt_time = BLI_time_now_seconds();
-  std::cout << "itts found, time = " << itt_time - plane_populate << "\n";
+  std::cout << "itts found, time = " << itt_time - overlap_time << "\n";
 #  endif
   CoplanarClusterInfo clinfo = find_clusters(*tm_clean, tri_bb, itt_map);
   if (dbg_level > 1) {
