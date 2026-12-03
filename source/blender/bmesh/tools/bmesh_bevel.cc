@@ -9,6 +9,7 @@
  */
 
 #include <algorithm>
+#include <cstring>
 
 #include "MEM_guardedalloc.h"
 
@@ -330,21 +331,21 @@ enum AngleKind {
 };
 
 /** Container for loops representing UV verts which should be merged together in a UV map. */
-using UVVertBucket = Set<BMLoop *>;
-
-/** Mapping of vertex to UV vert buckets (i.e. loops belonging to that `BMVert` key). */
-using UVVertMap = Map<BMVert *, Vector<UVVertBucket>>;
+using UVVertBucket = Vector<BMLoop *, 4>;
+using UVVertBuckets = Vector<UVVertBucket, 2>;
 
 /** Bevel parameters and state. */
 struct BevelParams {
   /** Records BevVerts made. */
   Map<BMVert *, BevVert *> vert_hash;
+  Vector<BevVert *> bev_verts;
+  Vector<BMFace *> edge_faces;
   /** Records new faces. */
   std::optional<Map<BMFace *, FKind>> face_hash;
   /** Records `UVFace` made. */
   Map<BMFace *, UVFace *> uv_face_hash;
   /** Container which keeps track of UV vert connectivity in different UV maps. */
-  Vector<UVVertMap> uv_vert_maps;
+  Vector<Map<BMVert *, UVVertBuckets>> uv_vert_maps;
   /**
    * Use for all allocations while bevel runs.
    * \note If we need to free we can switch to `BLI_mempool`.
@@ -781,6 +782,9 @@ static void record_face_kind(BevelParams *bp, BMFace *f, FKind fkind)
 {
   if (bp->face_hash) {
     bp->face_hash->add(f, fkind);
+    if (fkind == F_EDGE) {
+      bp->edge_faces.append(f);
+    }
   }
 }
 
@@ -1011,24 +1015,24 @@ static void update_uv_vert_map(BevelParams *bp,
     return;
   }
 
-  for (UVVertMap &uv_vert_map : bp->uv_vert_maps) {
+  for (Map<BMVert *, UVVertBuckets> &uv_vert_map : bp->uv_vert_maps) {
     BMIter iter;
     BMLoop *l;
     BM_ITER_ELEM (l, &iter, uv_face->f, BM_LOOPS_OF_FACE) {
-      Vector<UVVertBucket> *uv_vert_buckets = uv_vert_map.lookup_ptr(l->v);
+      UVVertBuckets *uv_vert_buckets = uv_vert_map.lookup_ptr(l->v);
       if (!uv_vert_buckets) {
-        /* New vertex (and a corresponding loop) needs to be registered. No need for further UV
-         * connectivity search, we just create a new bucket and move on. */
-        uv_vert_map.add(l->v, Vector<UVVertBucket>{{l}});
+        /* New vertex (and a corresponding loop) needs to be registered. No need for further
+         * UV connectivity search, we just create a new bucket and move on. */
+        uv_vert_map.add(l->v, UVVertBuckets{UVVertBucket{l}});
         continue;
       }
 
-      /* `orig_v` should always point to a vertex which takes part in a bevel operation and comes
-       * from the original mesh. This vertex is equivalent to what is stored in the `BevVert::v`
-       * field. */
+      /* `orig_v` should always point to a vertex which takes part in a bevel operation and
+       * comes from the original mesh. This vertex is equivalent to what is stored in the
+       * `BevVert::v` field. */
       BMVert *orig_v = nv_bv_map ? nv_bv_map->lookup(l->v) : bv;
-      BMLoop *orig_l = BM_face_vert_share_loop(uv_face->attached_frep, orig_v);
-      BLI_assert(orig_l != nullptr);
+      BMLoop *orig_l = nullptr;
+      const UVVertBuckets *orig_uv_vert_buckets = nullptr;
 
       bool is_bucket_found = false;
       BMIter iter2;
@@ -1043,29 +1047,36 @@ static void update_uv_vert_map(BevelParams *bp,
           continue;
         }
 
-        BMLoop *orig_l2 = BM_face_vert_share_loop(uv_face2->attached_frep, orig_v);
-        BLI_assert(orig_l2 != nullptr);
-
+        const bool same_frep = uv_face->attached_frep == uv_face2->attached_frep;
         bool is_orig_uv_verts_connected = false;
-        Vector<UVVertBucket> &orig_uv_vert_buckets = uv_vert_map.lookup(orig_v);
-        for (UVVertBucket &orig_uv_vert_bucket : orig_uv_vert_buckets) {
-          if (orig_uv_vert_bucket.contains(orig_l) && orig_uv_vert_bucket.contains(orig_l2)) {
-            is_orig_uv_verts_connected = true;
-            break;
+        if (!same_frep) {
+          /* Resolve lazily once, only when the representative faces differ. */
+          if (!orig_uv_vert_buckets) {
+            orig_l = BM_face_vert_share_loop(uv_face->attached_frep, orig_v);
+            BLI_assert(orig_l != nullptr);
+            orig_uv_vert_buckets = &uv_vert_map.lookup(orig_v);
+          }
+          BMLoop *orig_l2 = BM_face_vert_share_loop(uv_face2->attached_frep, orig_v);
+          BLI_assert(orig_l2 != nullptr);
+          for (const UVVertBucket &bucket : *orig_uv_vert_buckets) {
+            if (bucket.contains(orig_l) && bucket.contains(orig_l2)) {
+              is_orig_uv_verts_connected = true;
+              break;
+            }
           }
         }
 
-        /* Add loop `l` to the existing bucket containing neighboring loop `l2` if either of those
-         * conditions are met:
-         * 1. Neighboring faces (represented by `UVFace` objects) have the same representative face
-         *    attached to them.
-         * 2. If representative faces attached to faces containing both loops (`l` and `l2`) are
-         *    different but otherwise connected in UV space (`orig_l` and `orig_l2` are
+        /* Add loop `l` to the existing bucket containing neighboring loop `l2` if either of
+         * those conditions are met:
+         * 1. Neighboring faces (represented by `UVFace` objects) have the same
+         * representative face attached to them.
+         * 2. If representative faces attached to faces containing both loops (`l` and `l2`)
+         * are different but otherwise connected in UV space (`orig_l` and `orig_l2` are
          *    overlapping) for original input mesh. */
-        if (uv_face->attached_frep == uv_face2->attached_frep || is_orig_uv_verts_connected) {
+        if (same_frep || is_orig_uv_verts_connected) {
           for (UVVertBucket &uv_vert_bucket : *uv_vert_buckets) {
             if (uv_vert_bucket.contains(l2)) {
-              uv_vert_bucket.add(l);
+              uv_vert_bucket.append_non_duplicates(l);
               is_bucket_found = true;
               break;
             }
@@ -1097,7 +1108,7 @@ static void determine_uv_vert_connectivity(BevelParams *bp, BMesh *bm, BMVert *v
 
   for (int i = 0; i < num_uv_layers; ++i) {
     int uv_data_offset = CustomData_get_n_offset(&bm->ldata, CD_PROP_FLOAT2, i);
-    Vector<UVVertBucket> uv_vert_buckets;
+    UVVertBuckets uv_vert_buckets;
     BMIter iter;
     BMLoop *l;
     BM_ITER_ELEM (l, &iter, v, BM_LOOPS_OF_VERT) {
@@ -1107,7 +1118,7 @@ static void determine_uv_vert_connectivity(BevelParams *bp, BMesh *bm, BMVert *v
         for (BMLoop *l2 : uv_vert_bucket) {
           float *luv2 = BM_ELEM_CD_GET_FLOAT_P(l2, uv_data_offset);
           if (compare_v2v2(luv, luv2, STD_UV_CONNECT_LIMIT)) {
-            uv_vert_bucket.add(l);
+            uv_vert_bucket.append_non_duplicates(l);
             is_overlap_found = true;
             break;
           }
@@ -1121,16 +1132,16 @@ static void determine_uv_vert_connectivity(BevelParams *bp, BMesh *bm, BMVert *v
       }
     }
 
-    /* For now `determine_uv_vert_connectivity` is expected to be run at the beginning of the bevel
-     * operation, determining connectivity for each vertex `v` (from the original mesh). We expect
-     * `bp->uv_vert_maps[i]` to not contain vertex `v` at this point in time. */
-    BLI_assert(bp->uv_vert_maps[i].contains(v) == false);
-    bp->uv_vert_maps[i].add_new(v, uv_vert_buckets);
+    /* For now `determine_uv_vert_connectivity` is expected to be run at the beginning of the
+     * bevel operation, determining connectivity for each vertex `v` (from the original
+     * mesh). We expect `bp->uv_vert_maps[i]` to not contain vertex `v` at this point in
+     * time. */
+    bp->uv_vert_maps[i].add_new(v, std::move(uv_vert_buckets));
   }
 }
 
 /**
- * Merge UVs based on data gathered in `bm->uv_vert_maps`. If UV verts are in the same bucket,
+ * Merge UVs based on data gathered in `bp->uv_vert_maps`. If UV verts are in the same bucket,
  * merge them together. Note that this function exists purely because of imperfections in initial
  * UV position calculations using interpolation approach (`BM_loop_interp_from_face` function).
  */
@@ -1141,16 +1152,15 @@ static void bevel_merge_uvs(BevelParams *bp, BMesh *bm)
 
   for (int i = 0; i < num_uv_layers; ++i) {
     int uv_data_offset = CustomData_get_n_offset(&bm->ldata, CD_PROP_FLOAT2, i);
-    for (Vector<UVVertBucket> &uv_vert_buckets : bp->uv_vert_maps[i].values()) {
-      for (UVVertBucket &uv_vert_bucket : uv_vert_buckets) {
+    for (const auto &uv_vert_buckets : bp->uv_vert_maps[i].values()) {
+      for (const auto &uv_vert_bucket : uv_vert_buckets) {
         int num_uv_verts = uv_vert_bucket.size();
         if (num_uv_verts <= 1) {
           continue;
         }
         float uv[2] = {0.0f, 0.0f};
         for (BMLoop *l : uv_vert_bucket) {
-          float *luv = BM_ELEM_CD_GET_FLOAT_P(l, uv_data_offset);
-          add_v2_v2(uv, luv);
+          add_v2_v2(uv, BM_ELEM_CD_GET_FLOAT_P(l, uv_data_offset));
         }
         mul_v2_fl(uv, 1.0f / float(num_uv_verts));
         for (BMLoop *l : uv_vert_bucket) {
@@ -1428,7 +1438,7 @@ static void uv_vert_map_init(BevelParams *bp, BMesh *bm)
  */
 static void uv_vert_map_pop(BevelParams *bp, BMVert *v)
 {
-  for (UVVertMap &uv_vert_map : bp->uv_vert_maps) {
+  for (Map<BMVert *, UVVertBuckets> &uv_vert_map : bp->uv_vert_maps) {
     uv_vert_map.pop_try(v);
   }
 }
@@ -4237,21 +4247,19 @@ static void adjust_the_cycle_or_chain(BoundVert *vstart, bool iscycle)
  * It turns out that the dependent offsets either form chains or
  * cycles, and we can process each of those separately.
  */
-static void adjust_offsets(BevelParams *bp, BMesh *bm)
+/** Visit the affected vertices in original BMesh iteration order. */
+static void for_each_bevel_vert(BevelParams *bp, const auto &fn)
+{
+  for (BevVert *bv : bp->bev_verts) {
+    fn(bv);
+  }
+}
+
+static void adjust_offsets(BevelParams *bp)
 {
   /* Find and process chains and cycles of unvisited BoundVerts that have eon set. */
-  /* NOTE: for repeatability, iterate over all verts of mesh rather than over ghash'ed BMVerts. */
-  BMIter iter;
-  BMVert *bmv;
-  BM_ITER_MESH (bmv, &iter, bm, BM_VERTS_OF_MESH) {
-    if (!BM_elem_flag_test(bmv, BM_ELEM_TAG)) {
-      continue;
-    }
-    BevVert *bv = find_bevvert(bp, bmv);
+  for_each_bevel_vert(bp, [&](BevVert *bv) {
     BevVert *bvcur = bv;
-    if (!bv) {
-      continue;
-    }
     BoundVert *vanchor = bv->vmesh->boundstart;
     do {
       if (vanchor->visited || !vanchor->eon) {
@@ -4322,17 +4330,10 @@ static void adjust_offsets(BevelParams *bp, BMesh *bm)
         }
       }
     } while ((vanchor = vanchor->next) != bv->vmesh->boundstart);
-  }
+  });
 
   /* Rebuild boundaries with new width specs. */
-  BM_ITER_MESH (bmv, &iter, bm, BM_VERTS_OF_MESH) {
-    if (BM_elem_flag_test(bmv, BM_ELEM_TAG)) {
-      BevVert *bv = find_bevvert(bp, bmv);
-      if (bv) {
-        build_boundary(bp, bv, false);
-      }
-    }
-  }
+  for_each_bevel_vert(bp, [&](BevVert *bv) { build_boundary(bp, bv, false); });
 }
 
 /**
@@ -7342,9 +7343,8 @@ static void bevel_rebuild_existing_polygons(BMesh *bm,
 }
 
 /* If there were any wire edges, they need to be reattached somewhere. */
-static void bevel_reattach_wires(BMesh *bm, BevelParams *bp, BMVert *v)
+static void bevel_reattach_wires(BMesh *bm, BevelParams *bp, BMVert *v, BevVert *bv)
 {
-  BevVert *bv = find_bevvert(bp, v);
   if (!bv || bv->wirecount == 0 || !bv->vmesh) {
     return;
   }
@@ -8183,19 +8183,10 @@ static float vertex_collide_offset(BevelParams *bp, EdgeHalf *ea)
  * before geometry collisions happen. If the offset changes as a result of this, adjust the current
  * edge offset specs to reflect this clamping, and store the new offset in bp.offset.
  */
-static void bevel_limit_offset(BevelParams *bp, BMesh *bm)
+static void bevel_limit_offset(BevelParams *bp)
 {
   float limited_offset = bp->offset;
-  BMIter iter;
-  BMVert *bmv;
-  BM_ITER_MESH (bmv, &iter, bm, BM_VERTS_OF_MESH) {
-    if (!BM_elem_flag_test(bmv, BM_ELEM_TAG)) {
-      continue;
-    }
-    BevVert *bv = find_bevvert(bp, bmv);
-    if (!bv) {
-      continue;
-    }
+  for_each_bevel_vert(bp, [&](BevVert *bv) {
     for (int i = 0; i < bv->edgecount; i++) {
       EdgeHalf *eh = &bv->edges[i];
       if (bp->affect_type == BEVEL_AFFECT_VERTICES) {
@@ -8207,7 +8198,7 @@ static void bevel_limit_offset(BevelParams *bp, BMesh *bm)
         limited_offset = std::min(collision_offset, limited_offset);
       }
     }
-  }
+  });
 
   if (limited_offset < bp->offset) {
     /* All current offset specs have some number times bp->offset,
@@ -8216,14 +8207,7 @@ static void bevel_limit_offset(BevelParams *bp, BMesh *bm)
      * with the new limited_offset.
      */
     float offset_factor = limited_offset / bp->offset;
-    BM_ITER_MESH (bmv, &iter, bm, BM_VERTS_OF_MESH) {
-      if (!BM_elem_flag_test(bmv, BM_ELEM_TAG)) {
-        continue;
-      }
-      BevVert *bv = find_bevvert(bp, bmv);
-      if (!bv) {
-        continue;
-      }
+    for_each_bevel_vert(bp, [&](BevVert *bv) {
       for (int i = 0; i < bv->edgecount; i++) {
         EdgeHalf *eh = &bv->edges[i];
         eh->offset_l_spec *= offset_factor;
@@ -8231,7 +8215,7 @@ static void bevel_limit_offset(BevelParams *bp, BMesh *bm)
         eh->offset_l *= offset_factor;
         eh->offset_r *= offset_factor;
       }
-    }
+    });
     bp->offset = limited_offset;
   }
 }
@@ -8262,9 +8246,8 @@ void BM_mesh_bevel(BMesh *bm,
                    const int bweight_offset_edge)
 {
   BMIter iter, liter;
-  BMVert *v, *v_next;
+  BMVert *v;
   BMEdge *e;
-  BMFace *f;
   BMLoop *l;
   BevVert *bv;
   BevelParams bp{};
@@ -8344,6 +8327,12 @@ void BM_mesh_bevel(BMesh *bm,
   }
 
   bp.face_hash.emplace();
+  /* Start with a bounded estimate for sparse bevel selections on large meshes. */
+  bp.vert_hash.reserve(std::min(bm->totvert, 1024));
+  bp.face_hash->reserve(std::min(bm->totface, 2048));
+  if (CustomData_has_layer(&bm->ldata, CD_PROP_FLOAT2)) {
+    bp.uv_face_hash.reserve(std::min(bm->totface, 2048));
+  }
 
   math_layer_info_init(&bp, bm);
   uv_vert_map_init(&bp, bm);
@@ -8352,6 +8341,9 @@ void BM_mesh_bevel(BMesh *bm,
   BM_ITER_MESH (v, &iter, bm, BM_VERTS_OF_MESH) {
     if (BM_elem_flag_test(v, BM_ELEM_TAG)) {
       bv = bevel_vert_construct(bm, &bp, v);
+      if (bv) {
+        bp.bev_verts.append(bv);
+      }
       if (!limit_offset && bv) {
         build_boundary(&bp, bv, true);
         determine_uv_vert_connectivity(&bp, bm, v);
@@ -8361,23 +8353,18 @@ void BM_mesh_bevel(BMesh *bm,
 
   /* Perhaps clamp offset to avoid geometry collisions. */
   if (limit_offset) {
-    bevel_limit_offset(&bp, bm);
+    bevel_limit_offset(&bp);
 
     /* Assign initial new vertex positions. */
-    BM_ITER_MESH (v, &iter, bm, BM_VERTS_OF_MESH) {
-      if (BM_elem_flag_test(v, BM_ELEM_TAG)) {
-        bv = find_bevvert(&bp, v);
-        if (bv) {
-          build_boundary(&bp, bv, true);
-          determine_uv_vert_connectivity(&bp, bm, v);
-        }
-      }
-    }
+    for_each_bevel_vert(&bp, [&](BevVert *bv) {
+      build_boundary(&bp, bv, true);
+      determine_uv_vert_connectivity(&bp, bm, bv->v);
+    });
   }
 
   /* Perhaps do a pass to try to even out widths. */
   if (bp.offset_adjust) {
-    adjust_offsets(&bp, bm);
+    adjust_offsets(&bp);
   }
 
   /* Maintain consistent orientations for the asymmetrical custom profiles. */
@@ -8390,14 +8377,7 @@ void BM_mesh_bevel(BMesh *bm,
   }
 
   /* Build the meshes around vertices, now that positions are final. */
-  BM_ITER_MESH (v, &iter, bm, BM_VERTS_OF_MESH) {
-    if (BM_elem_flag_test(v, BM_ELEM_TAG)) {
-      bv = find_bevvert(&bp, v);
-      if (bv) {
-        build_vmesh(&bp, bm, bv);
-      }
-    }
-  }
+  for_each_bevel_vert(&bp, [&](BevVert *bv) { build_vmesh(&bp, bm, bv); });
 
   /* Build polygons for edges. */
   if (bp.affect_type != BEVEL_AFFECT_VERTICES) {
@@ -8409,34 +8389,28 @@ void BM_mesh_bevel(BMesh *bm,
   }
 
   /* Extend edge data like sharp edges and precompute normals for harden. */
-  BM_ITER_MESH (v, &iter, bm, BM_VERTS_OF_MESH) {
-    if (BM_elem_flag_test(v, BM_ELEM_TAG)) {
-      bv = find_bevvert(&bp, v);
-      if (bv) {
-        bevel_extend_edge_data(bv);
-      }
-    }
-  }
+  for_each_bevel_vert(&bp, [&](BevVert *bv) { bevel_extend_edge_data(bv); });
 
   /* Rebuild face polygons around affected vertices. */
   Set<BMFace *> rebuilt_orig_faces;
-  BM_ITER_MESH (v, &iter, bm, BM_VERTS_OF_MESH) {
-    if (BM_elem_flag_test(v, BM_ELEM_TAG)) {
-      bevel_rebuild_existing_polygons(bm, &bp, v, rebuilt_orig_faces);
-      bevel_reattach_wires(bm, &bp, v);
-    }
+  const auto rebuild_vertex = [&](BMVert *vert, BevVert *bev_vert) {
+    bevel_rebuild_existing_polygons(bm, &bp, vert, rebuilt_orig_faces);
+    bevel_reattach_wires(bm, &bp, vert, bev_vert);
+  };
+  for (BevVert *bev_vert : bp.bev_verts) {
+    rebuild_vertex(bev_vert->v, bev_vert);
   }
 
   for (BMFace *f : rebuilt_orig_faces) {
     BM_face_kill(bm, f);
   }
 
-  BM_ITER_MESH_MUTABLE (v, v_next, &iter, bm, BM_VERTS_OF_MESH) {
-    if (BM_elem_flag_test(v, BM_ELEM_TAG)) {
-      BLI_assert(find_bevvert(&bp, v) != nullptr);
-      uv_vert_map_pop(&bp, v);
-      BM_vert_kill(bm, v);
-    }
+  const auto kill_vertex = [&](BMVert *vert) {
+    uv_vert_map_pop(&bp, vert);
+    BM_vert_kill(bm, vert);
+  };
+  for (BevVert *bev_vert : bp.bev_verts) {
+    kill_vertex(bev_vert->v);
   }
 
   bevel_merge_uvs(&bp, bm);
@@ -8464,13 +8438,13 @@ void BM_mesh_bevel(BMesh *bm,
   }
 
   /* Clear the BM_ELEM_LONG_TAG tags, which were only set on some edges in F_EDGE faces. */
-  BM_ITER_MESH (f, &iter, bm, BM_FACES_OF_MESH) {
-    if (get_face_kind(&bp, f) != F_EDGE) {
-      continue;
-    }
-    BM_ITER_ELEM (l, &liter, f, BM_LOOPS_OF_FACE) {
+  const auto clear_long_tags = [&](BMFace *face) {
+    BM_ITER_ELEM (l, &liter, face, BM_LOOPS_OF_FACE) {
       BM_elem_flag_disable(l, BM_ELEM_LONG_TAG);
     }
+  };
+  for (BMFace *face : bp.edge_faces) {
+    clear_long_tags(face);
   }
 
   /* Primary free. */
