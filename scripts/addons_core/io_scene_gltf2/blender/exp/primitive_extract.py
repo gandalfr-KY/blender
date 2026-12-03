@@ -7,7 +7,6 @@ from copy import deepcopy
 from mathutils import Vector
 from ...blender.com.data_path import get_sk_exported
 from ...io.com.constants import ROUNDING_DIGIT
-from ...io.com.performance import gltf_io_fast_enabled
 from ...io.exp.user_extensions import export_user_extensions
 from ...io.com import constants as gltf2_io_constants
 from ..com import conversion as gltf2_blender_conversion
@@ -176,7 +175,7 @@ class PrimitiveCreator:
 
     def define_attributes(self):
 
-        if gltf_io_fast_enabled() and self.export_settings['gltf_attributes'] is False:
+        if self.export_settings['gltf_attributes'] is False:
             attributes = ()
         else:
             attributes = self.blender_mesh.attributes

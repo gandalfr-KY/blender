@@ -8,7 +8,6 @@ from .node import BlenderNode
 from .animation import BlenderAnimation
 from .vnode import VNode, compute_vnodes
 from ..com.extras import set_extras
-from ...io.com.performance import gltf_io_fast_enabled
 from ...io.imp.user_extensions import import_user_extensions
 
 
@@ -96,7 +95,7 @@ class BlenderScene():
     @staticmethod
     def select_imported_objects(gltf):
         """Select all (and only) the imported objects."""
-        fast = (gltf_io_fast_enabled() and bpy.app.background and not gltf.import_user_extensions
+        fast = (bpy.app.background and not gltf.import_user_extensions
                 and not isinstance(bpy.context.space_data, bpy.types.SpaceView3D))
         view_layer = bpy.context.view_layer if fast else None
         if bpy.ops.object.select_all.poll():

@@ -7,7 +7,6 @@ from mathutils import Matrix, Quaternion, Vector
 
 from ...io.com import gltf2_io
 from ...io.com import gltf2_io_extensions
-from ...io.com.performance import gltf_io_fast_enabled
 from ...io.exp.user_extensions import export_user_extensions
 from ..com.extras import generate_extras, BLACK_LIST
 from ..com.blender_default import LIGHTS
@@ -33,7 +32,7 @@ def gather_node(vnode, export_settings):
     if skin is not None:
         vnode.skin = skin
 
-    if (gltf_io_fast_enabled() and not export_settings['gltf_user_extensions']) or \
+    if not export_settings['gltf_user_extensions'] or \
             __should_export_mesh(blender_object, export_settings):
         mesh = __gather_mesh(vnode, blender_object, export_settings)
     else:
@@ -287,9 +286,23 @@ def __gather_mesh(vnode, blender_object, export_settings):
         # For duplis instancer, when show is off -> export as empty
         if vnode.force_as_empty is True:
             return None
+        fast = not export_settings['gltf_user_extensions']
         # Be sure that object is valid (no NaN for example)
         if blender_object.type == "MESH":
-            res = blender_object.data.validate()
+            mesh = blender_object.data
+            if fast:
+                # Only memoize validations that made no changes.
+                validated = export_settings.get('_validated_meshes')
+                if validated is None:
+                    validated = export_settings['_validated_meshes'] = set()
+                if mesh in validated:
+                    res = False
+                else:
+                    res = mesh.validate()
+                    if not res:
+                        validated.add(mesh)
+            else:
+                res = mesh.validate()
             if res is True:
                 export_settings['log'].warning("Mesh " + blender_object.data.name +
                                                " is not valid, and may be exported wrongly")
@@ -297,6 +310,13 @@ def __gather_mesh(vnode, blender_object, export_settings):
         modifiers = blender_object.modifiers
         if len(modifiers) == 0:
             modifiers = None
+
+        if fast and modifiers is None:
+            # Keep the existing mesh cache key and material bookkeeping for object-level overrides.
+            materials = tuple(ms.material for ms in blender_object.material_slots)
+            __keep_material_info(materials, True, export_settings)
+            return gltf2_blender_gather_mesh.gather_mesh(
+                blender_object.data, None, blender_object.vertex_groups, None, materials, None, export_settings)
 
         if export_settings['gltf_apply']:
             if modifiers is None:  # If no modifier, use original data, it will instance all shared data in a single glTF mesh
@@ -440,7 +460,7 @@ def __gather_mesh_from_blender_nonmesh(blender_object, export_settings):
 def __gather_name(blender_object, export_settings):
 
     new_name = blender_object.name if blender_object else "GN Instance"
-    if gltf_io_fast_enabled() and not export_settings['gltf_user_extensions']:
+    if not export_settings['gltf_user_extensions']:
         return new_name
 
     class GltfHookName:

@@ -10,7 +10,6 @@ import numpy as np
 from ...io.imp.user_extensions import import_user_extensions
 from ...io.imp.gltf2_io_binary import BinaryData
 from ...io.com.constants import DataType, ComponentType
-from ...io.com.performance import gltf_io_fast_enabled
 from ...blender.com.conversion import get_attribute_type
 from ..com.extras import set_extras
 from ..com.gltf2_blender_utils import fast_structured_np_unique
@@ -48,7 +47,7 @@ def create_mesh(gltf, mesh_idx, skin_idx):
     name = pymesh.name or 'Mesh_%d' % mesh_idx
     mesh = bpy.data.meshes.new(name)
 
-    fast_without_hooks = gltf_io_fast_enabled() and not gltf.import_user_extensions
+    fast_without_hooks = not gltf.import_user_extensions
     # Skin weights and shape keys need an object. Hooks can also access the
     # temporary object while the mesh is being built.
     needs_object = (
@@ -194,7 +193,7 @@ def do_primitives(gltf, mesh_idx, skin_idx, mesh, ob):
     """Put all primitive data into the mesh."""
     pymesh = gltf.data.meshes[mesh_idx]
 
-    if gltf_io_fast_enabled() and not gltf.import_user_extensions:
+    if not gltf.import_user_extensions:
         mesh_options = _DEFAULT_MESH_OPTIONS
     else:
         mesh_options = _mesh_options_from_hooks(gltf, pymesh, skin_idx)

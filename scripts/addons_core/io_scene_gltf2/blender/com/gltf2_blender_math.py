@@ -170,11 +170,14 @@ def scale_rot_swap_matrix(rot):
     If rot.to_matrix() is a signed permutation matrix, works for any s.
     Otherwise works only if s is a uniform scaling.
     """
+    w, x, y, z = rot
+    if w in (1.0, -1.0) and x == y == z == 0.0:
+        return Matrix.Identity(3)
+
     m = nearby_signed_perm_matrix(rot)  # snap to signed perm matrix
     m.transpose()  # invert permutation
-    for i in range(3):
-        for j in range(3):
-            m[i][j] = abs(m[i][j])  # discard sign
+    for i, row in enumerate(m):
+        m[i] = tuple(map(abs, row))
     return m
 
 

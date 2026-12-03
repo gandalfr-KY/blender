@@ -176,7 +176,10 @@ class BlenderNode():
         vids = [vnode_id] + gltf.vnodes[vnode_id].children
         for vid in vids:
             vnode = gltf.vnodes[vid]
-            dist = vnode.trs()[0].length
+            if not gltf.import_user_extensions:
+                dist = (vnode.rotation_after @ vnode.base_trs[0]).length
+            else:
+                dist = vnode.trs()[0].length
             sizes.append(dist * 0.4)
         return max(min(sizes, default=1), 0.001)
 
@@ -286,8 +289,7 @@ class BlenderNode():
         # Detect if the mesh will be a Point Cloud or not
         is_point_cloud = False
         if gltf.import_settings.get('import_point_as_pointcloud', False):
-            if all([prim.mode == 0 for prim in pymesh.primitives]):  # All POINTS
-                is_point_cloud = True
+            is_point_cloud = all(prim.mode == 0 for prim in pymesh.primitives)
         else:
             is_point_cloud = False
 

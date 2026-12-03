@@ -19,8 +19,6 @@ import sys
 import traceback
 from types import FunctionType
 
-from .performance import gltf_io_fast_enabled
-
 
 def from_int(x):
     assert isinstance(x, int) and not isinstance(x, bool)
@@ -35,7 +33,7 @@ def from_none(x):
 def from_union(fs, x):
     # Generated nullable fields end with from_none. Avoid throwing and
     # retaining an AssertionError for the missing value of each such field.
-    if x is None and type(fs) is list and len(fs) == 2 and fs[1] is from_none and gltf_io_fast_enabled():
+    if x is None and type(fs) is list and len(fs) == 2 and fs[1] is from_none:
         converter = fs[0]
         if type(converter) is FunctionType and converter.__module__ == __name__:
             return None
@@ -54,6 +52,27 @@ def from_union(fs, x):
             filename, line, func, text = tbi
             print('ERROR', 'An error occurred on line {} in statement {}'.format(line, text))
     assert False
+
+
+def _from_optional(converter, value):
+    if value is None:
+        return None
+    try:
+        return converter(value)
+    except AssertionError:
+        return from_union([converter, from_none], value)
+
+
+def _from_int_list(value):
+    return from_list(from_int, value)
+
+
+def _from_float_list(value):
+    return from_list(from_float, value)
+
+
+def _from_node_extensions(value):
+    return from_dict(lambda x: from_dict(lambda x: x, x), value)
 
 
 def from_dict(f, x):
@@ -110,7 +129,7 @@ def from_extension(x):
 
 
 def from_extra(x):
-    if x is None and gltf_io_fast_enabled():
+    if x is None:
         return None
     return extension_to_dict(x)
 
@@ -968,21 +987,21 @@ class Node:
     @staticmethod
     def from_dict(obj):
         assert isinstance(obj, dict)
-        camera = from_union([from_int, from_none], obj.get("camera"))
-        children = from_union([lambda x: from_list(from_int, x), from_none], obj.get("children"))
-        extensions = from_union([lambda x: from_dict(lambda x: from_dict(lambda x: x, x), x), from_none],
-                                obj.get("extensions"))
-        extras = obj.get("extras")
-        matrix = from_union([lambda x: from_list(from_float, x), from_none], obj.get("matrix"))
-        mesh = from_union([from_int, from_none], obj.get("mesh"))
-        name = from_union([from_str, from_none], obj.get("name"))
-        rotation = from_union([lambda x: from_list(from_float, x), from_none], obj.get("rotation"))
-        scale = from_union([lambda x: from_list(from_float, x), from_none], obj.get("scale"))
-        skin = from_union([from_int, from_none], obj.get("skin"))
-        translation = from_union([lambda x: from_list(from_float, x), from_none], obj.get("translation"))
-        weights = from_union([lambda x: from_list(from_float, x), from_none], obj.get("weights"))
-        return Node(camera, children, extensions, extras, matrix, mesh, name, rotation, scale, skin, translation,
-                    weights)
+        get = obj.get
+        return Node(
+            _from_optional(from_int, get("camera")),
+            _from_optional(_from_int_list, get("children")),
+            _from_optional(_from_node_extensions, get("extensions")),
+            from_extra(get("extras")),
+            _from_optional(_from_float_list, get("matrix")),
+            _from_optional(from_int, get("mesh")),
+            _from_optional(from_str, get("name")),
+            _from_optional(_from_float_list, get("rotation")),
+            _from_optional(_from_float_list, get("scale")),
+            _from_optional(from_int, get("skin")),
+            _from_optional(_from_float_list, get("translation")),
+            _from_optional(_from_float_list, get("weights")),
+        )
 
     def to_dict(self):
         result = {}

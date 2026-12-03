@@ -71,7 +71,7 @@ class BlenderGlTF():
             # X,Y,Z --> X,-Z,Y
             def convert_loc(x): return u * Vector([x[0], -x[2], x[1]])
             def convert_quat(q): return Quaternion([q[3], q[0], -q[2], q[1]])
-            def convert_scale(s): return Vector([s[0], s[2], s[1]])
+            def convert_scale(s): return Vector((s[0], s[2], s[1]))
 
             def convert_matrix(m):
                 return Matrix([

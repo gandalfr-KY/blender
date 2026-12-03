@@ -13,7 +13,6 @@ import traceback
 from ...io.exp import export as gltf2_io_export
 from ...io.exp import draco as gltf2_io_draco_compression_extension
 from ...io.exp.user_extensions import export_user_extensions
-from ...io.com.performance import gltf_io_fast_enabled
 from ..com import json_util
 from . import gather as gltf2_blender_gather
 from .exporter import GlTF2Exporter
@@ -81,8 +80,7 @@ def __export(export_settings):
 
     # now that addons possibly add some fields in json, we can fix if needed
     # Also deleting no more needed extensions, based on what we detected above
-    if (not gltf_io_fast_enabled() or export_settings['gltf_user_extensions']
-            or export_settings.get('pre_export_callbacks')):
+    if export_settings['gltf_user_extensions'] or export_settings.get('pre_export_callbacks'):
         schema_json = exporter.glTF.to_dict()
     json = __fix_json(schema_json, export_settings, passthrough_extensions)
 
@@ -518,8 +516,32 @@ _ALLOWED_EMPTY_COLLECTIONS_IF_ANIMATED = {
 
 
 def __fix_json(obj, export_settings, passthrough_extensions=()):
-    include_value = (__should_include_json_value_fast if gltf_io_fast_enabled()
-                     else __should_include_json_value)
+    include_value = __should_include_json_value_fast
+    if not export_settings['gltf_user_extensions']:
+        def fix(value):
+            value_type = type(value)
+            if value_type is dict:
+                fixed = {}
+                for key, child in value.items():
+                    if key == 'extras' and child is not None:
+                        fixed[key] = child
+                    elif include_value(key, child, export_settings):
+                        fixed[key] = child if key in passthrough_extensions and child is not None else fix(child)
+                return fixed
+            if value_type is list:
+                fixed = []
+                append = fixed.append
+                for child in value:
+                    append(fix(child))
+                return fixed
+            if value_type is float:
+                integer = int(value)
+                return integer if integer == value else value
+            if value_type in (str, int, bool, type(None)):
+                return value
+            return __fix_json_recursive(value, export_settings, passthrough_extensions, include_value)
+
+        return fix(obj)
     return __fix_json_recursive(obj, export_settings, passthrough_extensions, include_value)
 
 
@@ -556,51 +578,6 @@ def __should_include_json_value_fast(key, value, export_settings):
         if key not in _ALLOWED_EMPTY_COLLECTIONS_IF_ANIMATED or key not in export_settings['gltf_animated_extensions']:
             return False
     export_settings['gltf_need_to_keep_extension_declaration'].append(key)
-    return True
-
-
-def __should_include_json_value(key, value, export_settings):
-    allowed_empty_collections = ["KHR_materials_unlit"]
-    allowed_empty_collections_if_animated = \
-        [
-            "KHR_materials_specular",
-            "KHR_materials_clearcoat",
-            "KHR_texture_transform",
-            "KHR_materials_emissive_strength",
-            "KHR_materials_ior",
-            "KHR_materials_iridescence",
-            "KHR_materials_sheen",
-            "KHR_materials_transmission",
-            "KHR_materials_volume",
-            "KHR_lights_punctual",
-            "KHR_materials_anisotropy",
-            "KHR_materials_dispersion",
-        ]
-
-    if value is None:
-        return False
-    elif __is_empty_collection(value) and key not in allowed_empty_collections:
-        # Empty collection is not allowed, except if it is animated
-        if key in allowed_empty_collections_if_animated:
-            if key in export_settings['gltf_animated_extensions'].keys():
-                # There is an animation, so we can keep this empty collection, and store
-                # that this extension declaration needs to be kept
-                # TODO: this should be detected material by material, not globally
-                export_settings['gltf_need_to_keep_extension_declaration'].append(key)
-                return True
-            else:
-                # There is no animation, so we will not keep this empty collection
-                return False
-        # We can't have this empty collection, because it can't be animated
-        return False
-    elif not __is_empty_collection(value):
-        # If extensions is not empty, export it, always
-        # This can be an official extension, or a user extension
-        export_settings['gltf_need_to_keep_extension_declaration'].append(key)
-    elif __is_empty_collection(value) and key in allowed_empty_collections:
-        # We can have this empty collection for this extension. So keeping it, and
-        # store that this extension declaration needs to be kept
-        export_settings['gltf_need_to_keep_extension_declaration'].append(key)
     return True
 
 

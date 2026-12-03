@@ -12,7 +12,6 @@ from ...io.com import gltf2_io, gltf2_io_extensions
 from ...io.exp.meshopt import MeshoptEncoder
 from ...io.com.path import uri_to_path
 from ...io.com.constants import ComponentType, DataType
-from ...io.com.performance import gltf_io_fast_enabled
 from ...io.exp import binary_data as gltf2_io_binary_data, buffer as gltf2_io_buffer, image_data as gltf2_io_image_data
 from ...io.exp.user_extensions import export_user_extensions
 from .accessors import gather_accessor
@@ -38,7 +37,8 @@ class GlTF2Exporter:
         self.export_settings = export_settings
         self.__finalized = False
         # User extensions can change schema classes and edit the root arrays.
-        self.__fast = (gltf_io_fast_enabled() and not export_settings['gltf_user_extensions']
+        self.__fast_containers = not export_settings['gltf_user_extensions']
+        self.__fast = (not export_settings['gltf_user_extensions']
                        and not export_settings.get('pre_export_callbacks'))
 
         copyright = export_settings['gltf_copyright'] or None
@@ -628,6 +628,18 @@ class GlTF2Exporter:
         node_type = type(node)
         if self.__fast and node_type in _PRIMITIVE_TYPES:
             return node
+
+        if self.__fast_containers:
+            if node_type is list:
+                traverse = self.__traverse
+                for i, value in enumerate(node):
+                    node[i] = traverse(value)
+                return node
+            if node_type is dict:
+                traverse = self.__traverse
+                for key, value in node.items():
+                    node[key] = traverse(value)
+                return node
 
         # traverse nodes of a child of root property type and add them to the glTF root
         if node_type in self.__childOfRootPropertyTypeLookup:
