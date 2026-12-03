@@ -50,9 +50,6 @@
  */
 
 #include <algorithm>
-#include <climits>
-#include <cstdlib>
-#include <cstring>
 
 #include "BLI_string_ref.hh"
 #include "MEM_guardedalloc.h"
@@ -85,6 +82,32 @@
 #include "zbuf.h"
 
 namespace blender {
+
+template<typename Function>
+static void bake_pixel_ranges(const size_t pixels_num, bool disjoint, const Function &function)
+{
+  if (disjoint) {
+    threading::parallel_for(IndexRange(pixels_num), 4096, function);
+  }
+  else {
+    function(IndexRange(pixels_num));
+  }
+}
+
+static bool can_use_cached_bake_corner_tris(const Mesh &mesh)
+{
+  if (mesh.corners_num == int64_t(mesh.faces_num) * 3) {
+    return true;
+  }
+  /* N-gon triangulation can depend on which face normals existed when the cache was built. */
+  const OffsetIndices faces = mesh.faces();
+  for (const int face_i : faces.index_range()) {
+    if (faces[face_i].size() > 4) {
+      return false;
+    }
+  }
+  return true;
+}
 
 struct BakeDataZSpan {
   BakePixel *pixel_array;
@@ -131,17 +154,18 @@ static void store_bake_pixel(void *handle, int x, int y, float u, float v)
 
 void RE_bake_mask_fill(const BakePixel pixel_array[], const size_t pixels_num, char *mask)
 {
-  size_t i;
   if (!mask) {
     return;
   }
 
   /* only extend to pixels outside the mask area */
-  for (i = 0; i < pixels_num; i++) {
-    if (pixel_array[i].primitive_id != -1) {
-      mask[i] = FILTER_MASK_USED;
+  bake_pixel_ranges(pixels_num, true, [&](const IndexRange range) {
+    for (const int64_t i : range) {
+      if (pixel_array[i].primitive_id != -1) {
+        mask[i] = FILTER_MASK_USED;
+      }
     }
-  }
+  });
 }
 
 void RE_bake_margin(ImBuf *ibuf,
@@ -449,14 +473,8 @@ static bool cast_ray_highpoly(bke::BVHTreeFromMesh *treeData,
  */
 static TriTessFace *mesh_calc_tri_tessface(Mesh *mesh, bool tangent, Mesh *mesh_eval)
 {
-  int i;
-
   const int tottri = poly_to_tri_count(mesh->faces_num, mesh->corners_num);
   TriTessFace *triangles;
-
-  /* calculate normal for each face only once */
-  uint mpoly_prev = UINT_MAX;
-  float3 no;
 
   const Span<float3> positions = mesh->vert_positions();
   const OffsetIndices faces = mesh->faces();
@@ -465,7 +483,6 @@ static TriTessFace *mesh_calc_tri_tessface(Mesh *mesh, bool tangent, Mesh *mesh_
   const VArray<bool> sharp_faces =
       attributes.lookup_or_default<bool>("sharp_face", bke::AttrDomain::Face, false).varray;
 
-  int3 *corner_tris = MEM_new_array_uninitialized<int3>(tottri, __func__);
   triangles = MEM_new_array_zeroed<TriTessFace>(tottri, __func__);
 
   const bool calculate_normal = BKE_mesh_face_normals_are_dirty(mesh);
@@ -474,12 +491,21 @@ static TriTessFace *mesh_calc_tri_tessface(Mesh *mesh, bool tangent, Mesh *mesh_
     precomputed_normals = mesh->face_normals();
   }
 
-  if (!precomputed_normals.is_empty()) {
-    bke::mesh::corner_tris_calc_with_normals(
-        positions, faces, corner_verts, precomputed_normals, {corner_tris, tottri});
+  Array<int3> local_corner_tris;
+  Span<int3> corner_tris;
+  if (can_use_cached_bake_corner_tris(*mesh)) {
+    corner_tris = mesh->corner_tris();
   }
   else {
-    bke::mesh::corner_tris_calc(positions, faces, corner_verts, {corner_tris, tottri});
+    local_corner_tris.reinitialize(tottri);
+    if (!precomputed_normals.is_empty()) {
+      bke::mesh::corner_tris_calc_with_normals(
+          positions, faces, corner_verts, precomputed_normals, local_corner_tris);
+    }
+    else {
+      bke::mesh::corner_tris_calc(positions, faces, corner_verts, local_corner_tris);
+    }
+    corner_tris = local_corner_tris;
   }
 
   Array<float4> tspace;
@@ -490,7 +516,7 @@ static TriTessFace *mesh_calc_tri_tessface(Mesh *mesh, bool tangent, Mesh *mesh_
     Array<Array<float4>> result = bke::mesh::calc_uv_tangents(positions,
                                                               faces,
                                                               corner_verts,
-                                                              {corner_tris, tottri},
+                                                              corner_tris,
                                                               mesh->corner_tri_faces(),
                                                               VArraySpan(sharp_faces),
                                                               mesh->vert_normals(),
@@ -504,44 +530,48 @@ static TriTessFace *mesh_calc_tri_tessface(Mesh *mesh, bool tangent, Mesh *mesh_
 
   const Span<float3> vert_normals = mesh->vert_normals();
   const Span<int> tri_faces = mesh->corner_tri_faces();
-  for (i = 0; i < tottri; i++) {
-    const int3 &tri = corner_tris[i];
-    const int face_i = tri_faces[i];
+  const auto populate_triangles = [&](const IndexRange range) {
+    /* Use geometric normals when the cache was dirty on entry, as in the legacy path. */
+    int previous_face = -1;
+    float3 no;
+    for (const int64_t i : range) {
+      const int3 &tri = corner_tris[i];
+      const int face_i = tri_faces[i];
 
-    triangles[i].positions[0] = positions[corner_verts[tri[0]]];
-    triangles[i].positions[1] = positions[corner_verts[tri[1]]];
-    triangles[i].positions[2] = positions[corner_verts[tri[2]]];
-    triangles[i].vert_normals[0] = vert_normals[corner_verts[tri[0]]];
-    triangles[i].vert_normals[1] = vert_normals[corner_verts[tri[1]]];
-    triangles[i].vert_normals[2] = vert_normals[corner_verts[tri[2]]];
-    triangles[i].is_smooth = !sharp_faces[face_i];
+      triangles[i].positions[0] = positions[corner_verts[tri[0]]];
+      triangles[i].positions[1] = positions[corner_verts[tri[1]]];
+      triangles[i].positions[2] = positions[corner_verts[tri[2]]];
+      triangles[i].vert_normals[0] = vert_normals[corner_verts[tri[0]]];
+      triangles[i].vert_normals[1] = vert_normals[corner_verts[tri[1]]];
+      triangles[i].vert_normals[2] = vert_normals[corner_verts[tri[2]]];
+      triangles[i].is_smooth = !sharp_faces[face_i];
 
-    if (tangent) {
-      triangles[i].tspace[0] = tspace[tri[0]];
-      triangles[i].tspace[1] = tspace[tri[1]];
-      triangles[i].tspace[2] = tspace[tri[2]];
-    }
-
-    if (!corner_normals.is_empty()) {
-      triangles[i].loop_normal[0] = corner_normals[tri[0]];
-      triangles[i].loop_normal[1] = corner_normals[tri[1]];
-      triangles[i].loop_normal[2] = corner_normals[tri[2]];
-    }
-
-    if (calculate_normal) {
-      if (face_i != mpoly_prev) {
-        no = bke::mesh::face_normal_calc(positions, corner_verts.slice(faces[face_i]));
-        mpoly_prev = face_i;
+      if (tangent) {
+        triangles[i].tspace[0] = tspace[tri[0]];
+        triangles[i].tspace[1] = tspace[tri[1]];
+        triangles[i].tspace[2] = tspace[tri[2]];
       }
-      copy_v3_v3(triangles[i].normal, no);
-    }
-    else {
-      copy_v3_v3(triangles[i].normal, precomputed_normals[face_i]);
-    }
-  }
 
-  MEM_delete(corner_tris);
+      if (!corner_normals.is_empty()) {
+        triangles[i].loop_normal[0] = corner_normals[tri[0]];
+        triangles[i].loop_normal[1] = corner_normals[tri[1]];
+        triangles[i].loop_normal[2] = corner_normals[tri[2]];
+      }
 
+      if (calculate_normal) {
+        if (face_i != previous_face) {
+          no = bke::mesh::face_normal_calc(positions, corner_verts.slice(faces[face_i]));
+          previous_face = face_i;
+        }
+        copy_v3_v3(triangles[i].normal, no);
+      }
+      else {
+        copy_v3_v3(triangles[i].normal, precomputed_normals[face_i]);
+      }
+    }
+  };
+
+  threading::parallel_for(IndexRange(tottri), 2048, populate_triangles);
   return triangles;
 }
 
@@ -562,7 +592,6 @@ bool RE_bake_pixels_populate_from_objects(Mesh *me_low,
   bool is_cage = me_cage != nullptr;
   bool result = true;
 
-  Mesh *me_eval_low = nullptr;
   Mesh **me_highpoly;
 
   /* NOTE: all coordinates are in local space. */
@@ -578,8 +607,11 @@ bool RE_bake_pixels_populate_from_objects(Mesh *me_low,
   Array<bke::BVHTreeFromMesh> treeData(highpoly_num);
 
   if (!is_cage) {
-    me_eval_low = BKE_mesh_copy_for_eval(*me_low);
-    tris_low = mesh_calc_tri_tessface(me_low, true, me_eval_low);
+    /* Projection uses positions and vertex or face normals from these triangles. */
+    tris_low = mesh_calc_tri_tessface(me_low, false, nullptr);
+    /* Preserve the normal cache state observed by subsequent tangent conversion. */
+    me_low->face_normals();
+    me_low->corner_normals();
   }
   else if (is_custom_cage) {
     tris_low = mesh_calc_tri_tessface(me_low, false, nullptr);
@@ -672,9 +704,6 @@ cleanup:
   MEM_delete(tris_high);
   MEM_delete(me_highpoly);
 
-  if (me_eval_low) {
-    BKE_id_free(nullptr, me_eval_low);
-  }
   if (tris_low) {
     MEM_delete(tris_low);
   }
@@ -735,29 +764,36 @@ void RE_bake_pixels_populate(Mesh *mesh,
   bd.zspan = MEM_new_array_zeroed<ZSpan>(targets->images_num, "bake zspan");
 
   /* initialize all pixel arrays so we know which ones are 'blank' */
-  for (int i = 0; i < pixels_num; i++) {
-    pixel_array[i].primitive_id = -1;
-    pixel_array[i].object_id = 0;
-  }
+  bake_pixel_ranges(pixels_num, true, [&](const IndexRange range) {
+    for (const int64_t i : range) {
+      pixel_array[i].primitive_id = -1;
+      pixel_array[i].object_id = 0;
+    }
+  });
 
   for (int i = 0; i < targets->images_num; i++) {
     zbuf_alloc_span(&bd.zspan[i], targets->images[i].width, targets->images[i].height);
   }
 
   const int tottri = poly_to_tri_count(mesh->faces_num, mesh->corners_num);
-  int3 *corner_tris = MEM_new_array_uninitialized<int3>(size_t(tottri), __func__);
-
-  bke::mesh::corner_tris_calc(
-      mesh->vert_positions(), mesh->faces(), mesh->corner_verts(), {corner_tris, tottri});
+  Array<int3> local_corner_tris;
+  Span<int3> corner_tris;
+  if (can_use_cached_bake_corner_tris(*mesh)) {
+    corner_tris = mesh->corner_tris();
+  }
+  else {
+    local_corner_tris.reinitialize(tottri);
+    bke::mesh::corner_tris_calc(
+        mesh->vert_positions(), mesh->faces(), mesh->corner_verts(), local_corner_tris);
+    corner_tris = local_corner_tris;
+  }
 
   const Span<int> tri_faces = mesh->corner_tri_faces();
   const VArraySpan material_indices = *attributes.lookup<int>("material_index",
                                                               bke::AttrDomain::Face);
 
   const int materials_num = targets->materials_num;
-  const char *env = std::getenv("BLENDER_VRCHAT_OPT_BAKE_IMAGE_INDEX");
-  const bool use_image_index = !(env && std::strcmp(env, "0") == 0);
-  Array<Vector<int, 1>> material_image_ids(use_image_index ? std::max(materials_num, 1) : 0);
+  Array<Vector<int, 1>> material_image_ids(std::max(materials_num, 1));
   for (const int material_index : material_image_ids.index_range()) {
     const Image *image = materials_num > 0 ? targets->material_to_image[material_index] : nullptr;
     for (int image_id = 0; image_id < targets->images_num; image_id++) {
@@ -777,18 +813,8 @@ void RE_bake_pixels_populate(Mesh *mesh,
     const int material_index = (!material_indices.is_empty() && materials_num) ?
                                    clamp_i(material_indices[face_i], 0, materials_num - 1) :
                                    0;
-    const Image *image = !use_image_index && materials_num > 0 ?
-                             targets->material_to_image[material_index] :
-                             nullptr;
-    const Span<int> image_ids = use_image_index ? material_image_ids[material_index].as_span() :
-                                                 Span<int>();
-    const int image_count = use_image_index ? image_ids.size() : targets->images_num;
-    for (int image_index = 0; image_index < image_count; image_index++) {
-      const int image_id = use_image_index ? image_ids[image_index] : image_index;
+    for (const int image_id : material_image_ids[material_index]) {
       BakeImage *bk_image = &targets->images[image_id];
-      if (!use_image_index && bk_image->image != image) {
-        continue;
-      }
 
       /* Compute triangle vertex UV coordinates. */
       float vec[3][2];
@@ -815,7 +841,6 @@ void RE_bake_pixels_populate(Mesh *mesh,
     zbuf_free_span(&bd.zspan[i]);
   }
 
-  MEM_delete(corner_tris);
   MEM_delete(bd.zspan);
 }
 
@@ -869,7 +894,6 @@ void RE_bake_normal_world_to_tangent(const BakePixel pixel_array[],
                                      const eBakeNormalSwizzle normal_swizzle[3],
                                      const float mat[4][4])
 {
-  size_t i;
 
   TriTessFace *triangles;
 
@@ -879,104 +903,107 @@ void RE_bake_normal_world_to_tangent(const BakePixel pixel_array[],
 
   BLI_assert(pixels_num >= 3);
 
-  for (i = 0; i < pixels_num; i++) {
-    TriTessFace *triangle;
-    float tangents[3][3];
-    float normals[3][3];
-    float signs[3];
-    int j;
+  /* A stride smaller than three can make neighboring result writes overlap. */
+  bake_pixel_ranges(pixels_num, depth >= 3, [&](const IndexRange range) {
+    for (const int64_t i : range) {
+      TriTessFace *triangle;
+      float tangents[3][3];
+      float normals[3][3];
+      float signs[3];
+      int j;
 
-    float tangent[3];
-    float normal[3];
-    float binormal[3];
-    float sign;
-    float u, v, w;
+      float tangent[3];
+      float normal[3];
+      float binormal[3];
+      float sign;
+      float u, v, w;
 
-    float tsm[3][3]; /* tangent space matrix */
-    float itsm[3][3];
+      float tsm[3][3]; /* tangent space matrix */
+      float itsm[3][3];
 
-    size_t offset;
-    float nor[3]; /* texture normal */
+      size_t offset;
+      float nor[3]; /* texture normal */
 
-    bool is_smooth;
+      bool is_smooth;
 
-    int primitive_id = pixel_array[i].primitive_id;
+      int primitive_id = pixel_array[i].primitive_id;
 
-    offset = i * depth;
+      offset = i * depth;
 
-    if (primitive_id == -1) {
-      if (depth == 4) {
-        copy_v4_fl4(&result[offset], 0.5f, 0.5f, 1.0f, 1.0f);
-      }
-      else {
-        copy_v3_fl3(&result[offset], 0.5f, 0.5f, 1.0f);
-      }
-      continue;
-    }
-
-    triangle = &triangles[primitive_id];
-    is_smooth = triangle->is_smooth;
-
-    for (j = 0; j < 3; j++) {
-      const float4 *ts;
-
-      if (is_smooth) {
-        if (triangle->loop_normal[j]) {
-          copy_v3_v3(normals[j], triangle->loop_normal[j]);
+      if (primitive_id == -1) {
+        if (depth == 4) {
+          copy_v4_fl4(&result[offset], 0.5f, 0.5f, 1.0f, 1.0f);
         }
         else {
-          copy_v3_v3(normals[j], triangle->vert_normals[j]);
+          copy_v3_fl3(&result[offset], 0.5f, 0.5f, 1.0f);
         }
+        continue;
       }
 
-      ts = &triangle->tspace[j];
-      copy_v3_v3(tangents[j], ts->xyz());
-      signs[j] = ts->w;
+      triangle = &triangles[primitive_id];
+      is_smooth = triangle->is_smooth;
+
+      for (j = 0; j < 3; j++) {
+        const float4 *ts;
+
+        if (is_smooth) {
+          if (triangle->loop_normal[j]) {
+            copy_v3_v3(normals[j], triangle->loop_normal[j]);
+          }
+          else {
+            copy_v3_v3(normals[j], triangle->vert_normals[j]);
+          }
+        }
+
+        ts = &triangle->tspace[j];
+        copy_v3_v3(tangents[j], ts->xyz());
+        signs[j] = ts->w;
+      }
+
+      u = pixel_array[i].uv[0];
+      v = pixel_array[i].uv[1];
+      w = 1.0f - u - v;
+
+      /* normal */
+      if (is_smooth) {
+        interp_barycentric_tri_v3(normals, u, v, normal);
+      }
+      else {
+        copy_v3_v3(normal, triangle->normal);
+      }
+
+      /* tangent */
+      interp_barycentric_tri_v3(tangents, u, v, tangent);
+
+      /* sign */
+      /* The sign is the same at all face vertices for any non degenerate face.
+       * Just in case we clamp the interpolated value though. */
+      sign = (signs[0] * u + signs[1] * v + signs[2] * w) < 0 ? (-1.0f) : 1.0f;
+
+      /* binormal */
+      /* `B = sign * cross(N, T)` */
+      cross_v3_v3v3(binormal, normal, tangent);
+      mul_v3_fl(binormal, sign);
+
+      /* populate tangent space matrix */
+      copy_v3_v3(tsm[0], tangent);
+      copy_v3_v3(tsm[1], binormal);
+      copy_v3_v3(tsm[2], normal);
+
+      /* texture values */
+      copy_v3_v3(nor, &result[offset]);
+
+      /* converts from world space to local space */
+      mul_transposed_mat3_m4_v3(mat, nor);
+
+      invert_m3_m3(itsm, tsm);
+      mul_m3_v3(itsm, nor);
+      normalize_v3(nor);
+
+      /* save back the values */
+      normal_compress(&result[offset], nor, normal_swizzle);
     }
-
-    u = pixel_array[i].uv[0];
-    v = pixel_array[i].uv[1];
-    w = 1.0f - u - v;
-
-    /* normal */
-    if (is_smooth) {
-      interp_barycentric_tri_v3(normals, u, v, normal);
-    }
-    else {
-      copy_v3_v3(normal, triangle->normal);
-    }
-
-    /* tangent */
-    interp_barycentric_tri_v3(tangents, u, v, tangent);
-
-    /* sign */
-    /* The sign is the same at all face vertices for any non degenerate face.
-     * Just in case we clamp the interpolated value though. */
-    sign = (signs[0] * u + signs[1] * v + signs[2] * w) < 0 ? (-1.0f) : 1.0f;
-
-    /* binormal */
-    /* `B = sign * cross(N, T)` */
-    cross_v3_v3v3(binormal, normal, tangent);
-    mul_v3_fl(binormal, sign);
-
-    /* populate tangent space matrix */
-    copy_v3_v3(tsm[0], tangent);
-    copy_v3_v3(tsm[1], binormal);
-    copy_v3_v3(tsm[2], normal);
-
-    /* texture values */
-    copy_v3_v3(nor, &result[offset]);
-
-    /* converts from world space to local space */
-    mul_transposed_mat3_m4_v3(mat, nor);
-
-    invert_m3_m3(itsm, tsm);
-    mul_m3_v3(itsm, nor);
-    normalize_v3(nor);
-
-    /* save back the values */
-    normal_compress(&result[offset], nor, normal_swizzle);
-  }
+  });
 
   /* garbage collection */
   MEM_delete(triangles);
@@ -993,29 +1020,31 @@ void RE_bake_normal_world_to_object(const BakePixel pixel_array[],
                                     Object *ob,
                                     const eBakeNormalSwizzle normal_swizzle[3])
 {
-  size_t i;
   float iobmat[4][4];
 
   invert_m4_m4(iobmat, ob->object_to_world().ptr());
 
-  for (i = 0; i < pixels_num; i++) {
-    size_t offset;
-    float nor[3];
+  /* A stride smaller than three can make neighboring result writes overlap. */
+  bake_pixel_ranges(pixels_num, depth >= 3, [&](const IndexRange range) {
+    for (const int64_t i : range) {
+      size_t offset;
+      float nor[3];
 
-    if (pixel_array[i].primitive_id == -1) {
-      continue;
+      if (pixel_array[i].primitive_id == -1) {
+        continue;
+      }
+
+      offset = i * depth;
+      copy_v3_v3(nor, &result[offset]);
+
+      /* rotates only without translation */
+      mul_mat3_m4_v3(iobmat, nor);
+      normalize_v3(nor);
+
+      /* save back the values */
+      normal_compress(&result[offset], nor, normal_swizzle);
     }
-
-    offset = i * depth;
-    copy_v3_v3(nor, &result[offset]);
-
-    /* rotates only without translation */
-    mul_mat3_m4_v3(iobmat, nor);
-    normalize_v3(nor);
-
-    /* save back the values */
-    normal_compress(&result[offset], nor, normal_swizzle);
-  }
+  });
 }
 
 void RE_bake_normal_world_to_world(const BakePixel pixel_array[],
@@ -1024,22 +1053,24 @@ void RE_bake_normal_world_to_world(const BakePixel pixel_array[],
                                    float result[],
                                    const eBakeNormalSwizzle normal_swizzle[3])
 {
-  size_t i;
 
-  for (i = 0; i < pixels_num; i++) {
-    size_t offset;
-    float nor[3];
+  /* A stride smaller than three can make neighboring result writes overlap. */
+  bake_pixel_ranges(pixels_num, depth >= 3, [&](const IndexRange range) {
+    for (const int64_t i : range) {
+      size_t offset;
+      float nor[3];
 
-    if (pixel_array[i].primitive_id == -1) {
-      continue;
+      if (pixel_array[i].primitive_id == -1) {
+        continue;
+      }
+
+      offset = i * depth;
+      copy_v3_v3(nor, &result[offset]);
+
+      /* save back the values */
+      normal_compress(&result[offset], nor, normal_swizzle);
     }
-
-    offset = i * depth;
-    copy_v3_v3(nor, &result[offset]);
-
-    /* save back the values */
-    normal_compress(&result[offset], nor, normal_swizzle);
-  }
+  });
 }
 
 void RE_bake_ibuf_clear(Image *image, const bool is_tangent)
