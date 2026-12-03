@@ -935,7 +935,7 @@ bool GPU_offscreen_pool_enabled()
 {
   static const bool enabled = [] {
     const char *value = BLI_getenv("BLENDER_VRCHAT_OPT_OFFSCREEN_POOL");
-    return value && std::strcmp(value, "1") == 0;
+    return value == nullptr || std::strcmp(value, "0") != 0;
   }();
   return enabled;
 }

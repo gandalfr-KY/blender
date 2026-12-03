@@ -8,6 +8,7 @@
 
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <type_traits>
 
 #include "MEM_guardedalloc.h"
@@ -303,7 +304,7 @@ void IMB_filter_extend(ImBuf *ibuf, char *mask, int filter)
 {
   static const bool use_frontier = [] {
     const char *value = std::getenv("BLENDER_VRCHAT_OPT_BAKE_MARGIN_FRONTIER");
-    return value && value[0] == '1' && value[1] == '\0';
+    return value == nullptr || std::strcmp(value, "0") != 0;
   }();
   if (use_frontier && mask && filter > 0) {
     if (float *pixels = ibuf->float_data_for_write()) {

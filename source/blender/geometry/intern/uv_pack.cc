@@ -9,6 +9,7 @@
 #include "GEO_uv_pack.hh"
 
 #include <cstdlib>
+#include <cstring>
 
 #include "BKE_global.hh"
 
@@ -1181,7 +1182,7 @@ static bool use_occupancy_pyramid()
 {
   static const bool enabled = [] {
     const char *value = std::getenv("BLENDER_VRCHAT_OPT_UV_PACK_OCCUPANCY_PYRAMID");
-    return value && value[0] == '1' && value[1] == '\0';
+    return value == nullptr || std::strcmp(value, "0") != 0;
   }();
   return enabled;
 }

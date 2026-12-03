@@ -16,6 +16,7 @@
 #include <cassert>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <iostream>
 #include <limits>
 #include <memory>
@@ -283,7 +284,7 @@ static bool linear_solver_factorize_ldlt(LinearSolver *solver)
    * solver used by ABF and other callers on LU. */
   static const bool use_cholesky = [] {
     const char *value = std::getenv("BLENDER_VRCHAT_OPT_UV_LSCM_CHOLESKY");
-    return value && value[0] == '1' && value[1] == '\0';
+    return value == nullptr || std::strcmp(value, "0") != 0;
   }();
   if (!use_cholesky) {
     return false;

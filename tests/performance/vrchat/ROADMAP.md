@@ -107,7 +107,7 @@
 
 ## Adopted Flag Summary Table
 
-Phase 1〜4 で採用した 9 フラグはすべてデフォルトで無効。各環境変数に `=1` を指定すると有効になる。
+Phase 1〜4 で採用した 9 件の `BLENDER_VRCHAT_OPT_*` 最適化は、すべてデフォルトで有効。A/B テストやトラブルシューティングでは、対象の環境変数を `0` に設定すると個別に無効にできる（例 `BLENDER_VRCHAT_OPT_OFFSCREEN_POOL=0`）。
 
 | Phase | フラグ | 主な実測結果 | コミット件名 |
 | --- | --- | --- | --- |
@@ -119,4 +119,4 @@ Phase 1〜4 で採用した 9 フラグはすべてデフォルトで無効。�
 | 4 | `BLENDER_VRCHAT_OPT_UV_LSCM_CHOLESKY` | 24 チャートの Conformal −47.5%、ABF++ −23.2% | UV: Add BLENDER_VRCHAT_OPT_UV_LSCM_CHOLESKY and BLENDER_VRCHAT_OPT_UV_CHART_PARALLEL |
 | 4 | `BLENDER_VRCHAT_OPT_UV_CHART_PARALLEL` | 24 チャートの Conformal −32.4%、ABF++ −39.7% | UV: Add BLENDER_VRCHAT_OPT_UV_LSCM_CHOLESKY and BLENDER_VRCHAT_OPT_UV_CHART_PARALLEL |
 | 4 | `BLENDER_VRCHAT_OPT_BAKE_MARGIN_FRONTIER` | 2048×2048、margin=32、EXTEND のライトマップベイク −63.0% | ImBuf/Bake: Add BLENDER_VRCHAT_OPT_BAKE_MARGIN_FRONTIER for O(P+F) extend margin |
-| 4 | `BLENDER_VRCHAT_OPT_MIKKTSPACE_EDGE_PAIRING` | 130K 三角形の `calc_tangents` −22.3%〜−25.4% | 未コミット |
+| 4 | `BLENDER_VRCHAT_OPT_MIKKTSPACE_EDGE_PAIRING` | 130K 三角形の `calc_tangents` −22.3%〜−25.4% | MikkTSpace: Add BLENDER_VRCHAT_OPT_MIKKTSPACE_EDGE_PAIRING for linear welded-edge pairing |

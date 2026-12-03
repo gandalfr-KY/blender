@@ -8,6 +8,7 @@
 
 #include <bit>
 #include <cstdlib>
+#include <cstring>
 #include <functional>
 #include <vector>
 
@@ -4125,7 +4126,7 @@ static int p_chart_worker_count(const ParamHandle &handle)
 {
   static const bool use_parallel = [] {
     const char *value = std::getenv("BLENDER_VRCHAT_OPT_UV_CHART_PARALLEL");
-    return value && value[0] == '1' && value[1] == '\0';
+    return value == nullptr || std::strcmp(value, "0") != 0;
   }();
   return use_parallel && handle.ncharts > 1 ? BLI_system_thread_count() : 1;
 }

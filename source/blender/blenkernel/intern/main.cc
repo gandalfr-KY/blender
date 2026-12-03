@@ -89,7 +89,7 @@ bool BKE_main_id_lookup_enabled()
 {
   static const bool enabled = [] {
     const char *value = BLI_getenv("BLENDER_VRCHAT_OPT_RNA_NAME_INDEX");
-    return value && STREQ(value, "1");
+    return !(value && STREQ(value, "0"));
   }();
   return enabled;
 }

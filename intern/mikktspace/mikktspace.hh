@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cstdlib>
+#include <cstring>
 #include <unordered_map>
 
 #ifdef WITH_TBB
@@ -28,7 +29,7 @@ inline bool use_welded_edge_pairing()
 {
   static const bool enabled = [] {
     const char *value = std::getenv("BLENDER_VRCHAT_OPT_MIKKTSPACE_EDGE_PAIRING");
-    return value && value[0] == '1' && value[1] == '\0';
+    return value == nullptr || std::strcmp(value, "0") != 0;
   }();
   return enabled;
 }

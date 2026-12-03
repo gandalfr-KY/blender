@@ -155,7 +155,7 @@ static bool pipeline_depsgraph_reuse_enabled()
 {
   static const bool enabled = [] {
     const char *value = BLI_getenv("BLENDER_VRCHAT_OPT_PIPELINE_DEPSGRAPH_REUSE");
-    return value && std::strcmp(value, "1") == 0;
+    return value == nullptr || std::strcmp(value, "0") != 0;
   }();
   return enabled;
 }

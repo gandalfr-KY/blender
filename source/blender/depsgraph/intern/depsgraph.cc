@@ -240,7 +240,7 @@ bool Depsgraph::sparse_update_enabled()
 {
   static const bool enabled = [] {
     const char *value = BLI_getenv("BLENDER_VRCHAT_OPT_DEG_SPARSE");
-    return value && STREQ(value, "1");
+    return !(value && STREQ(value, "0"));
   }();
   return enabled;
 }
