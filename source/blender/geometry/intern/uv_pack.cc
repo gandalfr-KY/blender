@@ -8,6 +8,8 @@
 
 #include "GEO_uv_pack.hh"
 
+#include <cstdlib>
+
 #include "BKE_global.hh"
 
 #include "BLI_array.hh"
@@ -18,6 +20,7 @@
 #include "BLI_math_matrix.h"
 #include "BLI_math_rotation.h"
 #include "BLI_math_vector.h"
+#include "BLI_memory_utils.hh"
 #include "BLI_polyfill_2d.h"
 #include "BLI_polyfill_2d_beautify.h"
 #include "BLI_rect.h"
@@ -444,7 +447,7 @@ class UVAABBIsland {
  */
 static void pack_islands_alpaca_turbo(const int64_t exclude_index,
                                       const rctf &exclude,
-                                      const Span<std::unique_ptr<UVAABBIsland>> islands,
+                                      const Span<UVAABBIsland *> islands,
                                       const float target_aspect_y,
                                       MutableSpan<UVPhi> r_phis,
                                       rctf *r_extent)
@@ -555,7 +558,7 @@ static void update_hole_rotate(float2 &hole,
  */
 static void pack_islands_alpaca_rotate(const int64_t exclude_index,
                                        const rctf &exclude,
-                                       const Span<std::unique_ptr<UVAABBIsland>> islands,
+                                       const Span<UVAABBIsland *> islands,
                                        const float target_aspect_y,
                                        MutableSpan<UVPhi> r_phis,
                                        rctf *r_extent)
@@ -661,7 +664,7 @@ static void pack_islands_alpaca_rotate(const int64_t exclude_index,
  */
 static void pack_islands_fast(const int64_t exclude_index,
                               const rctf &exclude,
-                              const Span<std::unique_ptr<UVAABBIsland>> aabbs,
+                              const Span<UVAABBIsland *> aabbs,
                               const bool rotate,
                               const float target_aspect_y,
                               MutableSpan<UVPhi> r_phis,
@@ -676,7 +679,7 @@ static void pack_islands_fast(const int64_t exclude_index,
 }
 
 /** Frits Göbel, 1979. */
-static void pack_gobel(const Span<std::unique_ptr<UVAABBIsland>> aabbs,
+static void pack_gobel(const Span<UVAABBIsland *> aabbs,
                        const float scale,
                        const int m,
                        MutableSpan<UVPhi> r_phis)
@@ -718,7 +721,7 @@ static bool pack_islands_optimal_pack_table(const int table_count,
                                             const char * /*unused_comment*/,
                                             int64_t island_count,
                                             const float large_uv,
-                                            const Span<std::unique_ptr<UVAABBIsland>> aabbs,
+                                            const Span<UVAABBIsland *> aabbs,
                                             const UVPackIsland_Params &params,
                                             MutableSpan<UVPhi> r_phis,
                                             rctf *r_extent)
@@ -742,7 +745,7 @@ static bool pack_islands_optimal_pack_table(const int table_count,
 }
 
 /* Attempt to find an "Optimal" packing of the islands, e.g. assuming squares or circles. */
-static void pack_islands_optimal_pack(const Span<std::unique_ptr<UVAABBIsland>> aabbs,
+static void pack_islands_optimal_pack(const Span<UVAABBIsland *> aabbs,
                                       const UVPackIsland_Params &params,
                                       MutableSpan<UVPhi> r_phis,
                                       rctf *r_extent)
@@ -1075,7 +1078,7 @@ static void pack_islands_optimal_pack(const Span<std::unique_ptr<UVAABBIsland>> 
 }
 
 /* Wrapper around #BLI_box_pack_2d. */
-static void pack_island_box_pack_2d(const Span<std::unique_ptr<UVAABBIsland>> aabbs,
+static void pack_island_box_pack_2d(const Span<UVAABBIsland *> aabbs,
                                     const UVPackIsland_Params &params,
                                     MutableSpan<UVPhi> r_phis,
                                     rctf *r_extent)
@@ -1142,10 +1145,30 @@ class Occupancy {
                      const float margin,
                      const bool write) const;
 
-  int bitmap_radix = 800;               /* Width and Height of `bitmap`. */
+  static constexpr int bitmap_radix = 800; /* Width and Height of `bitmap`. */
   float bitmap_scale_reciprocal = 1.0f; /* == 1.0f / `bitmap_scale`. */
  private:
   mutable Array<float> bitmap_;
+
+  /* Keep both levels in scanline order so skipping blocks cannot reorder hits. */
+  static constexpr int block_width = 8;
+  static constexpr int group_width = 64;
+  struct RowMinima {
+    float row;
+    float groups[(bitmap_radix + group_width - 1) / group_width];
+    float blocks[(bitmap_radix + block_width - 1) / block_width];
+  };
+  mutable Array<RowMinima> row_minima_;
+
+  float trace_triangle_blocked(const float2 &uv0,
+                               const float2 &uv1,
+                               const float2 &uv2,
+                               int ix0,
+                               int iy0,
+                               int ix1,
+                               int iy1,
+                               float epsilon,
+                               bool write) const;
 
   mutable float2 witness_;         /* Witness to a previously known occupied pixel. */
   mutable float witness_distance_; /* Signed distance to nearest placed island. */
@@ -1154,7 +1177,18 @@ class Occupancy {
   const float terminal = 1048576.0f; /* 4 * bitmap_radix < terminal < INT_MAX / 4. */
 };
 
-Occupancy::Occupancy(const float initial_scale) : bitmap_(bitmap_radix * bitmap_radix, false)
+static bool use_occupancy_pyramid()
+{
+  static const bool enabled = [] {
+    const char *value = std::getenv("BLENDER_VRCHAT_OPT_UV_PACK_OCCUPANCY_PYRAMID");
+    return value && value[0] == '1' && value[1] == '\0';
+  }();
+  return enabled;
+}
+
+Occupancy::Occupancy(const float initial_scale)
+    : bitmap_(bitmap_radix * bitmap_radix, false),
+      row_minima_(use_occupancy_pyramid() ? bitmap_radix : 0)
 {
   increase_scale();
   bitmap_scale_reciprocal = bitmap_radix / initial_scale; /* Actually set the value. */
@@ -1172,6 +1206,11 @@ void Occupancy::clear()
 {
   for (int i = 0; i < bitmap_radix * bitmap_radix; i++) {
     bitmap_[i] = terminal;
+  }
+  for (RowMinima &minima : row_minima_) {
+    minima.row = terminal;
+    std::fill_n(minima.groups, std::size(minima.groups), terminal);
+    std::fill_n(minima.blocks, std::size(minima.blocks), terminal);
   }
   witness_.x = -1;
   witness_.y = -1;
@@ -1198,6 +1237,74 @@ static float signed_distance_fat_triangle(const float2 probe,
   result_ssq = std::min(result_ssq, math::length_squared(probe - uv2));
   BLI_assert(result_ssq >= 0.0f);
   return sqrtf(result_ssq);
+}
+
+float Occupancy::trace_triangle_blocked(const float2 &uv0,
+                                        const float2 &uv1,
+                                        const float2 &uv2,
+                                        const int ix0,
+                                        const int iy0,
+                                        const int ix1,
+                                        const int iy1,
+                                        const float epsilon,
+                                        const bool write) const
+{
+  for (int y = iy1 - 1; y >= iy0; y--) {
+    float *row = &bitmap_[y * bitmap_radix];
+    RowMinima &minima = row_minima_[y];
+    if (write) {
+      for (int x = ix1 - 1; x >= ix0;) {
+        const int block = x / block_width;
+        const int first = std::max(ix0, block * block_width);
+        float block_min = minima.blocks[block];
+        for (; x >= first; x--) {
+          const float distance = signed_distance_fat_triangle(float2(x, y), uv0, uv1, uv2);
+          row[x] = min_ff(distance, row[x]);
+          block_min = min_ff(row[x], block_min);
+        }
+        minima.blocks[block] = block_min;
+        const int group = block * block_width / group_width;
+        minima.groups[group] = min_ff(block_min, minima.groups[group]);
+        minima.row = min_ff(block_min, minima.row);
+      }
+      continue;
+    }
+
+    if (minima.row > epsilon) {
+      continue;
+    }
+    for (int x = ix1 - 1; x >= ix0;) {
+      const int group = x / group_width;
+      const int group_first = std::max(ix0, group * group_width);
+      if (minima.groups[group] > epsilon) {
+        x = group_first - 1;
+        continue;
+      }
+      while (x >= group_first) {
+        const int block = x / block_width;
+        const int block_first = std::max(group_first, block * block_width);
+        if (minima.blocks[block] > epsilon) {
+          x = block_first - 1;
+          continue;
+        }
+        for (; x >= block_first; x--) {
+          const float hotspot = row[x];
+          if (hotspot > epsilon) {
+            continue;
+          }
+          const float2 probe(x, y);
+          const float distance = signed_distance_fat_triangle(probe, uv0, uv1, uv2);
+          const float extent = epsilon - distance - hotspot;
+          if (extent > 0.0f) {
+            witness_ = probe;
+            witness_distance_ = hotspot;
+            return extent;
+          }
+        }
+      }
+    }
+  }
+  return -1.0f;
 }
 
 float Occupancy::trace_triangle(const float2 &uv0,
@@ -1238,6 +1345,9 @@ float Occupancy::trace_triangle(const float2 &uv0,
   }
 
   /* Iterate in opposite direction to outer search to improve witness effectiveness. */
+  if (!row_minima_.is_empty()) {
+    return trace_triangle_blocked(uv0s, uv1s, uv2s, ix0, iy0, ix1, iy1, epsilon, write);
+  }
   for (int y = iy1 - 1; y >= iy0; y--) {
     for (int x = ix1 - 1; x >= ix0; x--) {
       float *hotspot = &bitmap_[y * bitmap_radix + x];
@@ -1500,7 +1610,7 @@ class UVMinimumEnclosingSquareFinder {
  * If that square is smaller than `r_extent`, then update `r_phis` accordingly.
  * \return True if `r_phis` and `r_extent` are modified.
  */
-static bool rotate_inside_square(const Span<std::unique_ptr<UVAABBIsland>> island_indices,
+static bool rotate_inside_square(const Span<UVAABBIsland *> island_indices,
                                  const Span<PackIsland *> islands,
                                  const UVPackIsland_Params &params,
                                  const float scale,
@@ -1600,7 +1710,7 @@ static bool rotate_inside_square(const Span<std::unique_ptr<UVAABBIsland>> islan
  * => if `n` can ever be large, `bitmap_radix` will need to vary accordingly.
  */
 
-static int64_t pack_island_xatlas(const Span<std::unique_ptr<UVAABBIsland>> island_indices,
+static int64_t pack_island_xatlas(const Span<UVAABBIsland *> island_indices,
                                   const Span<PackIsland *> islands,
                                   const float scale,
                                   const float margin,
@@ -1825,28 +1935,35 @@ static float pack_islands_scale_margin(const Span<PackIsland *> islands,
   const bool all_can_rotate = can_rotate(islands, params);
 
   /* First, copy information from our input into the AABB structure. */
-  Array<std::unique_ptr<UVAABBIsland>> aabbs(islands.size());
+  const bool contiguous = use_occupancy_pyramid();
+  Array<UVAABBIsland> storage(contiguous ? islands.size() : 0);
+  Array<UVAABBIsland *> aabbs(islands.size(), nullptr);
+  BLI_SCOPED_DEFER([&]() {
+    if (!contiguous) {
+      for (UVAABBIsland *aabb : aabbs) {
+        delete aabb;
+      }
+    }
+  });
   for (const int64_t i : islands.index_range()) {
     PackIsland *pack_island = islands[i];
     float island_scale = scale;
     if (!pack_island->can_scale_(params)) {
       island_scale = 1.0f;
     }
-    std::unique_ptr<UVAABBIsland> aabb = std::make_unique<UVAABBIsland>();
+    UVAABBIsland *aabb = contiguous ? &storage[i] : new UVAABBIsland();
     aabb->index = i;
     aabb->uv_diagonal.x = pack_island->half_diagonal_.x * 2 * island_scale + 2 * margin;
     aabb->uv_diagonal.y = pack_island->half_diagonal_.y * 2 * island_scale + 2 * margin;
     aabb->aspect_y = pack_island->aspect_y;
-    aabbs[i] = std::move(aabb);
+    aabbs[i] = aabb;
   }
 
   /* Sort from "biggest" to "smallest". */
 
   if (all_can_rotate) {
     std::stable_sort(
-        aabbs.begin(),
-        aabbs.end(),
-        [&](const std::unique_ptr<UVAABBIsland> &a, const std::unique_ptr<UVAABBIsland> &b) {
+        aabbs.begin(), aabbs.end(), [&](const UVAABBIsland *a, const UVAABBIsland *b) {
           const bool can_translate_a = islands[a->index]->can_translate_(params);
           const bool can_translate_b = islands[b->index]->can_translate_(params);
           if (can_translate_a != can_translate_b) {
@@ -1876,9 +1993,7 @@ static float pack_islands_scale_margin(const Span<PackIsland *> islands,
   }
   else {
     std::stable_sort(
-        aabbs.begin(),
-        aabbs.end(),
-        [&](const std::unique_ptr<UVAABBIsland> &a, const std::unique_ptr<UVAABBIsland> &b) {
+        aabbs.begin(), aabbs.end(), [&](const UVAABBIsland *a, const UVAABBIsland *b) {
           const bool can_translate_a = islands[a->index]->can_translate_(params);
           const bool can_translate_b = islands[b->index]->can_translate_(params);
           if (can_translate_a != can_translate_b) {
@@ -1931,7 +2046,7 @@ static float pack_islands_scale_margin(const Span<PackIsland *> islands,
 
   alpaca_cutoff = std::max(alpaca_cutoff, locked_island_count); /* ...TODO... */
 
-  Span<std::unique_ptr<UVAABBIsland>> slow_aabbs = aabbs.as_span().take_front(
+  Span<UVAABBIsland *> slow_aabbs = aabbs.as_span().take_front(
       std::min(alpaca_cutoff, islands.size()));
   rctf extent = {0.0f, 1e30f, 0.0f, 1e30f};
 
