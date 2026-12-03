@@ -6,6 +6,9 @@
  * \ingroup imbuf
  */
 
+#include <cstdlib>
+#include <cstring>
+
 #include "BLI_utildefines.h"
 
 #include "MEM_guardedalloc.h"
@@ -125,6 +128,12 @@ bool IMB_gpu_get_compressed_format(const ImBuf *ibuf, gpu::TextureFormat *r_text
   return false;
 }
 
+static bool image_upload_direct_enabled()
+{
+  const char *env = std::getenv("BLENDER_VRCHAT_OPT_IMAGE_UPLOAD_DIRECT");
+  return !(env && std::strcmp(env, "0") == 0);
+}
+
 /**
  * Apply colormanagement and scale buffer if needed.
  * `*r_freedata` is set to true if the returned buffer need to be manually freed.
@@ -139,6 +148,18 @@ static void *imb_gpu_get_data(ImBuf *ibuf,
 {
   bool is_float_rect = (ibuf->float_data() != nullptr);
   const bool is_grayscale = allow_grayscale && imb_is_grayscale_texture_format_compatible(ibuf);
+  if (image_upload_direct_enabled() && !is_float_rect && ibuf->byte_data() && !is_grayscale &&
+      !do_rescale &&
+      (IMB_colormanagement_space_is_data(ibuf->byte_buffer.colorspace) ||
+       (!(IMB_alpha_affects_rgb(ibuf) && store_premultiplied) &&
+        (IMB_colormanagement_space_is_scene_linear_srgb(ibuf->byte_buffer.colorspace) ||
+         IMB_colormanagement_space_is_scene_linear(ibuf->byte_buffer.colorspace)))))
+  {
+    *r_freedata = false;
+    *r_data_format = GPU_DATA_UBYTE;
+    return const_cast<uchar *>(ibuf->byte_data());
+  }
+
   void *data_rect = (is_float_rect) ? static_cast<void *>(ibuf->float_data_for_write()) :
                                       static_cast<void *>(ibuf->byte_data_for_write());
   bool freedata = false;

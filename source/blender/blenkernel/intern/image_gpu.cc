@@ -6,7 +6,13 @@
  * \ingroup bke
  */
 
+#include <algorithm>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+
 #include "MEM_guardedalloc.h"
+#include "atomic_ops.h"
 
 #include "BLI_boxpack_2d.h"
 #include "BLI_linklist.h"
@@ -15,10 +21,13 @@
 #include "BLI_rect.h"
 #include "BLI_threads.h"
 #include "BLI_time.h"
+#include "BLI_vector.hh"
 
 #include "DNA_image_types.h"
+#include "DNA_object_types.h"
 #include "DNA_userdef_types.h"
 
+#include "IMB_cache.hh"
 #include "IMB_colormanagement.hh"
 #include "IMB_imbuf.hh"
 #include "IMB_imbuf_types.hh"
@@ -29,6 +38,8 @@
 #include "BKE_main.hh"
 
 #include "GPU_capabilities.hh"
+#include "GPU_format.hh"
+#include "GPU_memory_budget.hh"
 #include "GPU_state.hh"
 #include "GPU_texture.hh"
 
@@ -391,6 +402,61 @@ void BKE_image_ensure_gpu_texture(Image *image, ImageUser *iuser)
  * retrieval of images of type viewer. If use_tile_mapping is true and the image is a tiled images,
  * the returned texture will be a 2D texture array with a mapping texture to sampling the image at
  * arbitrary tiles, otherwise, only the tile in the image user will be retrieved. */
+static bool clean_imbuf_release_enabled()
+{
+  static const bool enabled = [] {
+    const char *env = std::getenv("BLENDER_VRCHAT_OPT_CLEAN_IMBUF_RELEASE");
+    return !(env && std::strcmp(env, "0") == 0);
+  }();
+  return enabled;
+}
+
+static void image_release_clean_gpu_source(Image &image, ImBuf &ibuf)
+{
+  if (!clean_imbuf_release_enabled() || !BLI_thread_is_main() || G.is_rendering ||
+      image.source != IMA_SRC_FILE || image.type != IMA_TYPE_IMAGE ||
+      (image.flag & IMA_USE_VIEWS) || (image.runtime->gpuflag & IMA_GPU_MIPMAP_UPDATE_DISABLED) ||
+      BKE_image_has_packedfile(&image))
+  {
+    return;
+  }
+
+  const GPUMemoryBudget ram = GPU_memory_budget_query_system();
+  if (!ram.valid || ram.headroom_bytes >= ram.budget_bytes * 0.35) {
+    return;
+  }
+
+  if (G_MAIN) {
+    for (const Object &object : G_MAIN->objects) {
+      if (object.mode & OB_MODE_TEXTURE_PAINT) {
+        return;
+      }
+    }
+  }
+
+  std::scoped_lock lock(image.runtime->cache_mutex);
+  ImBufCache *cache = image.runtime->cache;
+  /* The cache and this upload must be the only owners. Check dirty state under the cache lock
+   * and keep caches with any additional entries, including alternate views. */
+  if (!cache) {
+    return;
+  }
+
+  ImBufCacheIter *iter = IMB_cacheIter_new(cache);
+  bool single_buffer = !IMB_cacheIter_done(iter) && IMB_cacheIter_getImBuf(iter) == &ibuf;
+  if (single_buffer) {
+    IMB_cacheIter_step(iter);
+    single_buffer = IMB_cacheIter_done(iter);
+  }
+  IMB_cacheIter_free(iter);
+  if (single_buffer && atomic_load_int32(&ibuf.refcounter) == 1 &&
+      !(ibuf.userflags & IB_BITMAPDIRTY))
+  {
+    IMB_cache_free(cache);
+    image.runtime->cache = nullptr;
+  }
+}
+
 static ImageGPUTextures image_get_gpu_texture(Image *ima,
                                               ImageUser *iuser,
                                               ImBuf *image_buffer,
@@ -526,6 +592,9 @@ static ImageGPUTextures image_get_gpu_texture(Image *ima,
 
   if (*result.texture) {
     GPU_texture_original_size_set(*result.texture, ibuf->x, ibuf->y);
+    if (!image_buffer && textarget == TEXTARGET_2D) {
+      image_release_clean_gpu_source(*ima, *ibuf);
+    }
   }
 
   return result;
@@ -645,10 +714,110 @@ void BKE_image_free_anim_gputextures(Main *bmain)
   }
 }
 
+static bool image_vram_lru_enabled()
+{
+  static const bool enabled = [] {
+    const char *env = std::getenv("BLENDER_VRCHAT_OPT_IMAGE_VRAM_LRU");
+    return !(env && std::strcmp(env, "0") == 0);
+  }();
+  return enabled;
+}
+
+static uint64_t image_gpu_texture_size(const gpu::Texture *texture)
+{
+  using gpu::TextureFormat;
+  const TextureFormat format = GPU_texture_format(texture);
+  int block_width = 1;
+  uint64_t block_bytes;
+  switch (format) {
+    case TextureFormat::SRGB_DXT1:
+    case TextureFormat::SNORM_DXT1:
+      block_width = 4;
+      block_bytes = 8;
+      break;
+    case TextureFormat::SRGB_DXT3:
+    case TextureFormat::SRGB_DXT5:
+    case TextureFormat::SNORM_DXT3:
+    case TextureFormat::SNORM_DXT5:
+      block_width = 4;
+      block_bytes = 16;
+      break;
+    default:
+      block_bytes = gpu::to_bytesize(gpu::DataFormat(format));
+      break;
+  }
+
+  const int layers = std::max(1, GPU_texture_layer_count(texture));
+  int width = GPU_texture_width(texture);
+  int height = std::max(1, GPU_texture_height(texture));
+  uint64_t bytes = 0;
+  for (int mip = 0; mip < GPU_texture_mip_count(texture); mip++) {
+    const uint64_t blocks_x = (width + block_width - 1) / block_width;
+    const uint64_t blocks_y = (height + block_width - 1) / block_width;
+    bytes += blocks_x * blocks_y * layers * block_bytes;
+    width = std::max(1, width / 2);
+    height = std::max(1, height / 2);
+  }
+  return bytes;
+}
+
+
+static void image_gpu_evict_under_pressure(Main &bmain, int64_t now)
+{
+  const GPUMemoryBudget budget = GPU_memory_budget_query();
+  if (!budget.valid || budget.headroom_bytes >= budget.budget_bytes / 5) {
+    return;
+  }
+
+  /* Called after the viewport draw. Leave recently used textures available to other regions. */
+  Vector<Image *> candidates;
+  for (Image &image : bmain.images) {
+    if (!(image.flag & IMA_NOCOLLECT) && image.source != IMA_SRC_VIEWER &&
+        !(image.runtime->gpuflag & IMA_GPU_MIPMAP_UPDATE_DISABLED) &&
+        image.type != IMA_TYPE_R_RESULT &&
+        image.type != IMA_TYPE_COMPOSITE && now - image.runtime->lastused >= 2 &&
+        BKE_image_has_gpu_texture(&image))
+    {
+      candidates.append(&image);
+    }
+  }
+  std::sort(candidates.begin(), candidates.end(), [](const Image *a, const Image *b) {
+    return a->runtime->lastused < b->runtime->lastused;
+  });
+
+  /* Texture destruction can be deferred by the backend. Estimate the bytes released instead
+   * of waiting for the allocator's budget query to reflect the eviction. */
+  const uint64_t target = budget.budget_bytes / 4 - budget.headroom_bytes;
+  uint64_t released = 0;
+  for (Image *image : candidates) {
+    if (released >= target) {
+      break;
+    }
+    for (const auto &views : image->runtime->gputexture) {
+      for (gpu::Texture *texture : views) {
+        if (texture) {
+          released += image_gpu_texture_size(texture);
+        }
+      }
+    }
+    BKE_image_free_gputextures(image);
+    image->runtime->lastused = now;
+  }
+}
+
 void BKE_image_free_old_gputextures(Main *bmain)
 {
   static int64_t lasttime = 0;
   int64_t ctime = BLI_time_now_seconds_i();
+
+  static int64_t last_pressure_check = -1;
+  if (bmain && U.textimeout != 0 && BLI_thread_is_main() && !G.is_rendering &&
+      ctime != last_pressure_check &&
+      image_vram_lru_enabled())
+  {
+    last_pressure_check = ctime;
+    image_gpu_evict_under_pressure(*bmain, ctime);
+  }
 
   /*
    * Run garbage collector once for every collecting period of time
@@ -766,7 +935,7 @@ static void gpu_texture_update_scaled(gpu::Texture *tex,
 }
 
 static void gpu_texture_update_unscaled(gpu::Texture *tex,
-                                        uchar *rect,
+                                        const uchar *rect,
                                         float *rect_float,
                                         int x,
                                         int y,
@@ -783,14 +952,23 @@ static void gpu_texture_update_unscaled(gpu::Texture *tex,
     y += tile_offset[1];
   }
 
-  void *data = (rect_float) ? static_cast<void *>(rect_float + tex_offset) :
-                              static_cast<void *>(rect + tex_offset);
+  const void *data = rect_float ? static_cast<const void *>(rect_float + tex_offset) :
+                                  static_cast<const void *>(rect + tex_offset);
   eGPUDataFormat data_format = (rect_float) ? GPU_DATA_FLOAT : GPU_DATA_UBYTE;
 
   /* Partial update without scaling. Stride and offset are used to copy only a
    * subset of a possible larger buffer than what we are updating. */
 
   GPU_texture_update_sub(tex, data_format, data, x, y, math::max(layer, 0), w, h, 1, tex_stride);
+}
+
+static bool image_upload_direct_enabled()
+{
+  static const bool enabled = [] {
+    const char *env = std::getenv("BLENDER_VRCHAT_OPT_IMAGE_UPLOAD_DIRECT");
+    return !(env && std::strcmp(env, "0") == 0);
+  }();
+  return enabled;
 }
 
 static void gpu_texture_update_from_ibuf(
@@ -819,7 +997,8 @@ static void gpu_texture_update_from_ibuf(
 
   /* Get texture data pointers. */
   float *rect_float = ibuf->float_data_for_write();
-  uchar *rect = ibuf->byte_data_for_write();
+  const uchar *rect = ibuf->byte_data();
+  uchar *converted = nullptr;
   int tex_stride = ibuf->x;
   int tex_offset = ibuf->channels * (y * ibuf->x + x);
 
@@ -843,17 +1022,26 @@ static void gpu_texture_update_from_ibuf(
   }
   else {
     /* Byte image is in original colorspace from the file, and may need conversion. */
-    if (IMB_colormanagement_space_is_data(ibuf->byte_buffer.colorspace) && !scaled) {
-      /* Not scaled Non-color data, just store buffer as is. */
+    const bool is_data = IMB_colormanagement_space_is_data(ibuf->byte_buffer.colorspace);
+    const bool copy_only = !is_data && image_upload_direct_enabled() && rect &&
+                           !(IMB_alpha_affects_rgb(ibuf) && store_premultiplied) &&
+                           (IMB_colormanagement_space_is_scene_linear_srgb(
+                                ibuf->byte_buffer.colorspace) ||
+                            IMB_colormanagement_space_is_scene_linear(ibuf->byte_buffer.colorspace));
+    if (!scaled && (is_data || copy_only)) {
+      if (copy_only) {
+        tex_offset = 4 * (y * ibuf->x + x);
+      }
+      /* Upload the source rows directly. */
     }
     else if (IMB_colormanagement_space_is_scene_linear_srgb(ibuf->byte_buffer.colorspace) ||
              IMB_colormanagement_space_is_scene_linear(ibuf->byte_buffer.colorspace) ||
-             IMB_colormanagement_space_is_data(ibuf->byte_buffer.colorspace))
+             is_data)
     {
       /* scene linear + sRGB transfer function or scene linear or scaled down non-color data,
        * store as byte texture that the GPU can decode directly. */
-      rect = MEM_new_array_uninitialized<uchar>(4 * size_t(w) * size_t(h), __func__);
-      if (rect == nullptr) {
+      converted = MEM_new_array_uninitialized<uchar>(4 * size_t(w) * size_t(h), __func__);
+      if (converted == nullptr) {
         return;
       }
 
@@ -862,7 +1050,8 @@ static void gpu_texture_update_from_ibuf(
 
       /* Convert to scene linear with sRGB compression, and premultiplied for
        * correct texture interpolation. */
-      IMB_colormanagement_imbuf_to_byte_texture(rect, x, y, w, h, ibuf, store_premultiplied);
+      IMB_colormanagement_imbuf_to_byte_texture(converted, x, y, w, h, ibuf, store_premultiplied);
+      rect = converted;
     }
     else {
       /* Other colorspace, store as float texture to avoid precision loss. */
@@ -910,9 +1099,7 @@ static void gpu_texture_update_from_ibuf(
   }
 
   /* Free buffers if needed. */
-  if (rect && rect != ibuf->byte_data()) {
-    MEM_delete(rect);
-  }
+  MEM_SAFE_DELETE(converted);
   if (rect_float && rect_float != ibuf->float_data()) {
     MEM_delete(rect_float);
   }
