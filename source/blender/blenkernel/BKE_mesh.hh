@@ -221,6 +221,23 @@ void normals_corner_custom_set(Span<float3> vert_positions,
                                MutableSpan<short2> r_clnors_data);
 
 /**
+ * Set custom normals using spaces computed for the current mesh and sharp edges, with
+ * #CornerNormalSpaceArray::create_corners_by_space enabled. The caller must first replace
+ * zero-vector inputs with the corresponding decoded corner normals.
+ */
+void normals_corner_custom_set_with_spaces(Span<float3> vert_positions,
+                                           OffsetIndices<int> faces,
+                                           Span<int> corner_verts,
+                                           Span<int> corner_edges,
+                                           GroupedSpan<int> vert_to_face_map,
+                                           Span<float3> face_normals,
+                                           Span<bool> sharp_faces,
+                                           MutableSpan<bool> sharp_edges,
+                                           MutableSpan<float3> r_custom_corner_normals,
+                                           MutableSpan<short2> r_clnors_data,
+                                           const CornerNormalSpaceArray &spaces);
+
+/**
  * \param sharp_faces: Optional array used to mark specific faces for sharp shading.
  */
 void normals_corner_custom_set_from_verts(Span<float3> vert_positions,

@@ -16,7 +16,6 @@
 #include "BLI_math_vector.h"
 
 #include "BLI_array_utils.hh"
-#include "BLI_bit_vector.hh"
 #include "BLI_enumerable_thread_specific.hh"
 #include "BLI_linklist.h"
 #include "BLI_math_base.hh"
@@ -967,13 +966,19 @@ static void collect_corner_info(const OffsetIndices<int> faces,
                                 MutableSpan<VertCornerInfo> r_corner_infos)
 {
   for (const int i : vert_faces.index_range()) {
-    const int face = vert_faces[i];
-    r_corner_infos[i].face = face;
-    r_corner_infos[i].corner = face_find_corner_from_vert(faces[face], corner_verts, vert);
-    r_corner_infos[i].corner_prev = face_corner_prev(faces[face], r_corner_infos[i].corner);
-    r_corner_infos[i].corner_next = face_corner_next(faces[face], r_corner_infos[i].corner);
-    r_corner_infos[i].vert_prev = corner_verts[r_corner_infos[i].corner_prev];
-    r_corner_infos[i].vert_next = corner_verts[r_corner_infos[i].corner_next];
+    VertCornerInfo &info = r_corner_infos[i];
+    info.face = vert_faces[i];
+    const IndexRange face = faces[info.face];
+    IndexRange search_range = face;
+    /* The sorted map contains one entry per corner, including repeated vertices in a face. */
+    if (i > 0 && vert_faces[i - 1] == info.face) {
+      search_range = face.drop_front(r_corner_infos[i - 1].corner - face.start() + 1);
+    }
+    info.corner = face_find_corner_from_vert(search_range, corner_verts, vert);
+    info.corner_prev = face_corner_prev(face, info.corner);
+    info.corner_next = face_corner_next(face, info.corner);
+    info.vert_prev = corner_verts[info.corner_prev];
+    info.vert_next = corner_verts[info.corner_next];
   }
 }
 
@@ -1436,137 +1441,14 @@ static void mesh_normals_corner_custom_set(const Span<float3> positions,
                                            const bool use_vertices,
                                            MutableSpan<float3> r_custom_corner_normals,
                                            MutableSpan<bool> sharp_edges,
-                                           MutableSpan<short2> r_clnors_data)
+                                           MutableSpan<short2> r_clnors_data,
+                                           const CornerNormalSpaceArray *prebuilt_spaces = nullptr)
 {
-  /* We *may* make that poor #bke::mesh::normals_calc_corners() even more complex by making it
-   * handling that feature too, would probably be more efficient in absolute. However, this
-   * function *is not* performance-critical, since it is mostly expected to be called by IO add-ons
-   * when importing custom normals, and modifier (and perhaps from some editing tools later?). So
-   * better to keep some simplicity here, and just call #bke::mesh::normals_calc_corners() twice!
-   */
-  CornerNormalSpaceArray lnors_spacearr;
-  lnors_spacearr.create_corners_by_space = true;
-  BitVector<> done_corners(corner_verts.size(), false);
-  Array<float3> corner_normals(corner_verts.size());
-  const Array<int> corner_to_face = build_corner_to_face_map(faces);
-
-  /* Compute current lnor spacearr. */
-  normals_calc_corners(positions,
-                       faces,
-                       corner_verts,
-                       corner_edges,
-                       vert_to_face_map,
-                       face_normals,
-                       sharp_edges,
-                       sharp_faces,
-                       r_clnors_data,
-                       &lnors_spacearr,
-                       corner_normals);
-
-  /* Set all given zero vectors to their default value. */
-  if (use_vertices) {
-    for (const int i : positions.index_range()) {
-      if (is_zero_v3(r_custom_corner_normals[i])) {
-        copy_v3_v3(r_custom_corner_normals[i], vert_normals[i]);
-      }
-    }
-  }
-  else {
-    for (const int i : corner_verts.index_range()) {
-      if (is_zero_v3(r_custom_corner_normals[i])) {
-        copy_v3_v3(r_custom_corner_normals[i], corner_normals[i]);
-      }
-    }
-  }
-
-  /* Now, check each current smooth fan (one lnor space per smooth fan!),
-   * and if all its matching custom corner_normals are not (enough) equal, add sharp edges as
-   * needed. This way, next time we run bke::mesh::normals_calc_corners(), we'll get lnor
-   * spacearr/smooth fans matching given custom corner_normals. Note this code *will never* unsharp
-   * edges! And quite obviously, when we set custom normals per vertices, running this is
-   * absolutely useless. */
-  bool added_sharp_edge = false;
-  if (use_vertices) {
-    done_corners.fill(true);
-  }
-  else {
-    for (const int i : corner_verts.index_range()) {
-      if (done_corners[i]) {
-        continue;
-      }
-
-      const int space_index = lnors_spacearr.corner_space_indices[i];
-      const Span<int> fan_corners = lnors_spacearr.corners_by_space[space_index];
-
-      /* Notes:
-       * - In case of mono-corner smooth fan, we have nothing to do.
-       * - Loops in this linklist are ordered (in reversed order compared to how they were
-       *   discovered by bke::mesh::normals_calc_corners(), but this is not a problem).
-       *   Which means if we find a mismatching clnor,
-       *   we know all remaining corners will have to be in a new, different smooth fan/lnor space.
-       * - In smooth fan case, we compare each clnor against a ref one,
-       *   to avoid small differences adding up into a real big one in the end!
-       */
-      if (fan_corners.is_empty()) {
-        done_corners[i].set();
-        continue;
-      }
-
-      int prev_corner = -1;
-      const float *org_nor = nullptr;
-
-      for (int i = fan_corners.index_range().last(); i >= 0; i--) {
-        const int corner = fan_corners[i];
-        float *nor = r_custom_corner_normals[corner];
-
-        if (!org_nor) {
-          org_nor = nor;
-        }
-        else if (dot_v3v3(org_nor, nor) < LNOR_SPACE_TRIGO_THRESHOLD) {
-          /* Current normal differs too much from org one, we have to tag the edge between
-           * previous corner's face and current's one as sharp.
-           * We know those two corners do not point to the same edge,
-           * since we do not allow reversed winding in a same smooth fan. */
-          const IndexRange face = faces[corner_to_face[corner]];
-          const int corner_prev = face_corner_prev(face, corner);
-          const int edge = corner_edges[corner];
-          const int edge_prev = corner_edges[corner_prev];
-          const int prev_edge = corner_edges[prev_corner];
-          const int sharp_edge = prev_edge == edge_prev ? prev_edge : edge;
-          added_sharp_edge |= !sharp_edges[sharp_edge];
-          sharp_edges[sharp_edge] = true;
-
-          org_nor = nor;
-        }
-
-        prev_corner = corner;
-        done_corners[corner].set();
-      }
-
-      /* We also have to check between last and first corners,
-       * otherwise we may miss some sharp edges here!
-       * This is just a simplified version of above while loop.
-       * See #45984. */
-      if (fan_corners.size() > 1 && org_nor) {
-        const int corner = fan_corners.last();
-        float *nor = r_custom_corner_normals[corner];
-
-        if (dot_v3v3(org_nor, nor) < LNOR_SPACE_TRIGO_THRESHOLD) {
-          const IndexRange face = faces[corner_to_face[corner]];
-          const int corner_prev = face_corner_prev(face, corner);
-          const int edge = corner_edges[corner];
-          const int edge_prev = corner_edges[corner_prev];
-          const int prev_edge = corner_edges[prev_corner];
-          const int sharp_edge = prev_edge == edge_prev ? prev_edge : edge;
-          added_sharp_edge |= !sharp_edges[sharp_edge];
-          sharp_edges[sharp_edge] = true;
-        }
-      }
-    }
-
-  }
-  if (added_sharp_edge) {
-    /* And now, recompute our new auto `corner_normals` and lnor spacearr! */
+  CornerNormalSpaceArray computed_spaces;
+  computed_spaces.create_corners_by_space = true;
+  Array<float3> corner_normals;
+  const auto compute_spaces = [&]() {
+    corner_normals.reinitialize(corner_verts.size());
     normals_calc_corners(positions,
                          faces,
                          corner_verts,
@@ -1576,51 +1458,116 @@ static void mesh_normals_corner_custom_set(const Span<float3> positions,
                          sharp_edges,
                          sharp_faces,
                          r_clnors_data,
-                         &lnors_spacearr,
+                         &computed_spaces,
                          corner_normals);
+  };
+
+  if (prebuilt_spaces == nullptr) {
+    compute_spaces();
+
+    /* Set all given zero vectors to their default value. */
+    const Span<float3> defaults = use_vertices ? vert_normals : corner_normals.as_span();
+    threading::parallel_for(defaults.index_range(), 4096, [&](const IndexRange range) {
+      for (const int i : range) {
+        if (is_zero_v3(r_custom_corner_normals[i])) {
+          copy_v3_v3(r_custom_corner_normals[i], defaults[i]);
+        }
+      }
+    });
   }
 
-  /* And we just have to convert plain object-space custom normals to our
-   * lnor space-encoded ones. */
-  for (const int i : corner_verts.index_range()) {
-    if (lnors_spacearr.corner_space_indices[i] == -1) {
-      done_corners[i].reset();
-      if (G.debug & G_DEBUG) {
-        printf("WARNING! Still getting invalid nullptr corner space in second for loop %d!\n", i);
+  const CornerNormalSpaceArray *spaces = prebuilt_spaces ? prebuilt_spaces : &computed_spaces;
+
+  /* A change to an edge can split fans at both endpoints. Collect the changes against the
+   * original fan topology, then apply them together. */
+  if (!use_vertices) {
+    const Array<int> corner_to_face = build_corner_to_face_map(faces);
+    threading::EnumerableThreadSpecific<Vector<int>> edges_to_sharpen;
+    const auto edge_between_corners = [&](const int prev_corner, const int corner) {
+      const IndexRange face = faces[corner_to_face[corner]];
+      const int edge_prev = corner_edges[face_corner_prev(face, corner)];
+      const int prev_edge = corner_edges[prev_corner];
+      return prev_edge == edge_prev ? prev_edge : corner_edges[corner];
+    };
+
+    threading::parallel_for(spaces->spaces.index_range(), 256, [&](const IndexRange range) {
+      Vector<int> &local_edges = edges_to_sharpen.local();
+      for (const int space_i : range) {
+        const Span<int> fan_corners = spaces->corners_by_space[space_i];
+        if (fan_corners.size() < 2) {
+          continue;
+        }
+
+        /* Walk in reverse winding order. Keep comparing to the reference normal until the
+         * difference requires a new fan, then compare against the start of that fan. */
+        int prev_corner = fan_corners.last();
+        const float *ref_normal = r_custom_corner_normals[prev_corner];
+        for (int i = fan_corners.size() - 2; i >= 0; i--) {
+          const int corner = fan_corners[i];
+          const float *normal = r_custom_corner_normals[corner];
+          if (dot_v3v3(ref_normal, normal) < LNOR_SPACE_TRIGO_THRESHOLD) {
+            local_edges.append(edge_between_corners(prev_corner, corner));
+            ref_normal = normal;
+          }
+          prev_corner = corner;
+        }
+
+        /* Also compare across the end of the fan, as in #45984. */
+        if (dot_v3v3(ref_normal, r_custom_corner_normals[fan_corners.last()]) <
+            LNOR_SPACE_TRIGO_THRESHOLD)
+        {
+          local_edges.append(edge_between_corners(prev_corner, fan_corners.last()));
+        }
       }
-      continue;
-    }
-    if (!done_corners[i]) {
-      continue;
-    }
+    });
 
-    const int space_index = lnors_spacearr.corner_space_indices[i];
-    const Span<int> fan_corners = lnors_spacearr.corners_by_space[space_index];
-
-    /* Note we accumulate and average all custom normals in current smooth fan,
-     * to avoid getting different clnors data (tiny differences in plain custom normals can
-     * give rather huge differences in computed 2D factors). */
-    if (fan_corners.size() < 2) {
-      const int nidx = use_vertices ? corner_verts[i] : i;
-      r_clnors_data[i] = corner_space_custom_normal_to_data(lnors_spacearr.spaces[space_index],
-                                                            r_custom_corner_normals[nidx]);
-      done_corners[i].reset();
+    bool added_sharp_edge = false;
+    for (const Vector<int> &local_edges : edges_to_sharpen) {
+      for (const int edge : local_edges) {
+        added_sharp_edge |= !sharp_edges[edge];
+        sharp_edges[edge] = true;
+      }
     }
-    else {
+    if (added_sharp_edge) {
+      compute_spaces();
+      spaces = &computed_spaces;
+    }
+  }
+
+  if (G.debug & G_DEBUG) {
+    for (const int corner : spaces->corner_space_indices.index_range()) {
+      if (spaces->corner_space_indices[corner] == -1) {
+        printf("WARNING! Still getting invalid nullptr corner space in second for loop %d!\n",
+               corner);
+      }
+    }
+  }
+
+  /* Each fan owns its corners. Average in the original winding order before encoding. */
+  threading::parallel_for(spaces->spaces.index_range(), 256, [&](const IndexRange range) {
+    for (const int space_i : range) {
+      const Span<int> fan_corners = spaces->corners_by_space[space_i];
+      const CornerNormalSpace &space = spaces->spaces[space_i];
+      if (fan_corners.is_empty()) {
+        continue;
+      }
+      if (fan_corners.size() == 1) {
+        const int corner = fan_corners.first();
+        const int nidx = use_vertices ? corner_verts[corner] : corner;
+        r_clnors_data[corner] = corner_space_custom_normal_to_data(space,
+                                                                   r_custom_corner_normals[nidx]);
+        continue;
+      }
+
       float3 avg_nor(0.0f);
       for (const int corner : fan_corners) {
         const int nidx = use_vertices ? corner_verts[corner] : corner;
         avg_nor += r_custom_corner_normals[nidx];
-        done_corners[corner].reset();
       }
-
       mul_v3_fl(avg_nor, 1.0f / float(fan_corners.size()));
-      short2 clnor_data_tmp = corner_space_custom_normal_to_data(
-          lnors_spacearr.spaces[space_index], avg_nor);
-
-      r_clnors_data.fill_indices(fan_corners, clnor_data_tmp);
+      r_clnors_data.fill_indices(fan_corners, corner_space_custom_normal_to_data(space, avg_nor));
     }
-  }
+  });
 }
 
 void normals_corner_custom_set(const Span<float3> vert_positions,
@@ -1647,6 +1594,37 @@ void normals_corner_custom_set(const Span<float3> vert_positions,
                                  r_custom_corner_normals,
                                  sharp_edges,
                                  r_clnors_data);
+}
+
+void normals_corner_custom_set_with_spaces(const Span<float3> vert_positions,
+                                           const OffsetIndices<int> faces,
+                                           const Span<int> corner_verts,
+                                           const Span<int> corner_edges,
+                                           const GroupedSpan<int> vert_to_face_map,
+                                           const Span<float3> face_normals,
+                                           const Span<bool> sharp_faces,
+                                           MutableSpan<bool> sharp_edges,
+                                           MutableSpan<float3> r_custom_corner_normals,
+                                           MutableSpan<short2> r_clnors_data,
+                                           const CornerNormalSpaceArray &spaces)
+{
+  const bool has_spaces = spaces.create_corners_by_space &&
+                          spaces.corners_by_space.size() == spaces.spaces.size() &&
+                          spaces.corner_space_indices.size() == corner_verts.size();
+  BLI_assert(has_spaces);
+  mesh_normals_corner_custom_set(vert_positions,
+                                 faces,
+                                 corner_verts,
+                                 corner_edges,
+                                 vert_to_face_map,
+                                 {},
+                                 face_normals,
+                                 sharp_faces,
+                                 false,
+                                 r_custom_corner_normals,
+                                 sharp_edges,
+                                 r_clnors_data,
+                                 has_spaces ? &spaces : nullptr);
 }
 
 void normals_corner_custom_set_from_verts(const Span<float3> vert_positions,

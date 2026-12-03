@@ -7,14 +7,15 @@
  */
 
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 
-#include "MEM_guardedalloc.h"
-
 #include "BLI_array.hh"
-
+#include "BLI_enumerable_thread_specific.hh"
 #include "BLI_math_vector.h"
+#include "BLI_task.hh"
+#include "BLI_vector.hh"
 
 #include "BLT_translation.hh"
 
@@ -53,8 +54,8 @@ struct ModePair {
 /* Sorting function used in modifier, sorts in decreasing order. */
 static int modepair_cmp_by_val_inverse(const void *p1, const void *p2)
 {
-  ModePair *r1 = static_cast<ModePair *>(const_cast<void *>(p1));
-  ModePair *r2 = static_cast<ModePair *>(const_cast<void *>(p2));
+  const ModePair *r1 = static_cast<const ModePair *>(p1);
+  const ModePair *r2 = static_cast<const ModePair *>(p2);
 
   return (r1->val < r2->val) ? 1 : ((r1->val > r2->val) ? -1 : 0);
 }
@@ -81,6 +82,7 @@ struct WeightedNormalData {
   Span<int> corner_verts;
   Span<int> corner_edges;
   GroupedSpan<int> vert_to_face_map;
+  GroupedSpan<int> vert_to_corner_map;
   Span<int> loop_to_face;
   MutableSpan<short2> clnors;
 
@@ -95,21 +97,30 @@ struct WeightedNormalData {
 
   float weight;
   short mode;
+};
 
-  /* Lower-level, internal processing data. */
-  float cached_inverse_powers_of_weight[NUM_CACHED_INVERSE_POWERS_OF_WEIGHT];
+struct InversePowerCache {
+  float values[NUM_CACHED_INVERSE_POWERS_OF_WEIGHT];
+  bool computed[NUM_CACHED_INVERSE_POWERS_OF_WEIGHT] = {};
 
-  Span<WeightedNormalDataAggregateItem> items_data;
-
-  ModePair *mode_pair;
-  MutableSpan<int8_t> vertex_group_membership;
+  float get(const float weight, const int loops_num)
+  {
+    if (loops_num < NUM_CACHED_INVERSE_POWERS_OF_WEIGHT) {
+      if (!computed[loops_num]) {
+        values[loops_num] = 1.0f / powf(weight, loops_num);
+        computed[loops_num] = true;
+      }
+      return values[loops_num];
+    }
+    return 1.0f / powf(weight, loops_num);
+  }
 };
 
 /**
  * Check strength of given face compared to those found so far for that given item
  * (vertex or smooth fan), and reset matching item_data in case we get a stronger new strength.
  */
-static bool check_item_face_strength(WeightedNormalData *wn_data,
+static bool check_item_face_strength(const WeightedNormalData *wn_data,
                                      WeightedNormalDataAggregateItem *item_data,
                                      const int face_index)
 {
@@ -125,41 +136,15 @@ static bool check_item_face_strength(WeightedNormalData *wn_data,
   return mp_strength == item_data->curr_strength;
 }
 
-static void aggregate_item_normal(WeightedNormalModifierData *wnmd,
-                                  WeightedNormalData *wn_data,
+static void aggregate_item_normal(const WeightedNormalModifierData *wnmd,
+                                  const WeightedNormalData *wn_data,
+                                  InversePowerCache &inv_power_cache,
                                   WeightedNormalDataAggregateItem *item_data,
-                                  const int mv_index,
                                   const int face_index,
                                   const float curr_val,
                                   const bool use_face_influence)
 {
   const Span<float3> face_normals = wn_data->face_normals;
-
-  const MDeformVert *dvert = wn_data->dvert;
-  const int defgrp_index = wn_data->defgrp_index;
-  const bool use_invert_vgroup = wn_data->use_invert_vgroup;
-
-  const float weight = wn_data->weight;
-
-  float *cached_inverse_powers_of_weight = wn_data->cached_inverse_powers_of_weight;
-
-  if (dvert != nullptr) {
-    MutableSpan<int8_t> membership = wn_data->vertex_group_membership;
-    bool vert_of_group;
-    if (membership.is_empty()) {
-      vert_of_group = BKE_defvert_find_index(&dvert[mv_index], defgrp_index) != nullptr;
-    }
-    else {
-      int8_t &cached_membership = membership[mv_index];
-      if (cached_membership == -1) {
-        cached_membership = BKE_defvert_find_index(&dvert[mv_index], defgrp_index) != nullptr;
-      }
-      vert_of_group = cached_membership != 0;
-    }
-    if (vert_of_group == use_invert_vgroup) {
-      return;
-    }
-  }
 
   if (use_face_influence && !check_item_face_strength(wn_data, item_data, face_index)) {
     return;
@@ -175,298 +160,305 @@ static void aggregate_item_normal(WeightedNormalModifierData *wnmd,
     item_data->curr_val = curr_val;
   }
 
-  /* Exponentially divided weight for each normal
-   * (since a few values will be used by most cases, we cache those). */
-  const int loops_num = item_data->loops_num;
-  if (loops_num < NUM_CACHED_INVERSE_POWERS_OF_WEIGHT &&
-      cached_inverse_powers_of_weight[loops_num] == 0.0f)
-  {
-    cached_inverse_powers_of_weight[loops_num] = 1.0f / powf(weight, loops_num);
-  }
-  const float inverted_n_weight = loops_num < NUM_CACHED_INVERSE_POWERS_OF_WEIGHT ?
-                                      cached_inverse_powers_of_weight[loops_num] :
-                                      1.0f / powf(weight, loops_num);
+  const float inverted_n_weight = inv_power_cache.get(wn_data->weight, item_data->loops_num);
 
   madd_v3_v3fl(item_data->normal, face_normals[face_index], curr_val * inverted_n_weight);
 }
 
-static void apply_weights_vertex_normal(WeightedNormalModifierData *wnmd,
-                                        WeightedNormalData *wn_data)
+static bool has_nan_values(const Span<ModePair> pairs)
+{
+  return threading::parallel_reduce(
+      pairs.index_range(),
+      4096,
+      false,
+      [&](const IndexRange range, const bool found) {
+        if (found) {
+          return true;
+        }
+        for (const int i : range) {
+          if (std::isnan(pairs[i].val)) {
+            return true;
+          }
+        }
+        return false;
+      },
+      [](const bool a, const bool b) { return a || b; });
+}
+
+static void apply_weights_vertex_normal(const WeightedNormalModifierData *wnmd,
+                                        const WeightedNormalData *wn_data,
+                                        Array<ModePair> &mode_pairs)
 {
   const int verts_num = wn_data->verts_num;
-
   const Span<float3> positions = wn_data->vert_positions;
   const OffsetIndices faces = wn_data->faces;
   const Span<int> corner_verts = wn_data->corner_verts;
   const Span<int> corner_edges = wn_data->corner_edges;
-
-  MutableSpan<short2> clnors = wn_data->clnors;
-  const Span<int> loop_to_face = wn_data->loop_to_face;
-
+  const Span<int> corner_to_face = wn_data->loop_to_face;
   const Span<float3> face_normals = wn_data->face_normals;
-  const VArray<int> face_strength = wn_data->face_strength;
-
-  const MDeformVert *dvert = wn_data->dvert;
-
-  const short mode = wn_data->mode;
-  ModePair *mode_pair = wn_data->mode_pair;
-
-  bke::mesh::CornerNormalSpaceArray lnors_spacearr;
+  const MutableSpan<short2> clnors = wn_data->clnors;
 
   const bool keep_sharp = (wnmd->flag & MOD_WEIGHTEDNORMAL_KEEP_SHARP) != 0;
   const bool use_face_influence = (wnmd->flag & MOD_WEIGHTEDNORMAL_FACE_INFLUENCE) != 0 &&
-                                  bool(face_strength);
-  const bool has_vgroup = dvert != nullptr;
+                                  bool(wn_data->face_strength);
+  const bool has_vgroup = wn_data->dvert != nullptr;
+  const bool use_face_area = wn_data->mode == MOD_WEIGHTEDNORMAL_MODE_FACE;
 
-  Array<int8_t> vertex_group_membership(has_vgroup ? verts_num : 0, int8_t(-1));
-  wn_data->vertex_group_membership = vertex_group_membership;
-
+  bke::mesh::CornerNormalSpaceArray lnors_spacearr;
   Array<float3> corner_normals;
-
-  Array<WeightedNormalDataAggregateItem> items_data;
-  if (keep_sharp) {
-    /* This will give us loop normal spaces,
-     * we do not actually care about computed corner_normals for now... */
+  if (keep_sharp || has_vgroup) {
+    lnors_spacearr.create_corners_by_space = true;
     corner_normals.reinitialize(corner_verts.size());
     bke::mesh::normals_calc_corners(positions,
                                     faces,
                                     corner_verts,
                                     corner_edges,
                                     wn_data->vert_to_face_map,
-                                    wn_data->face_normals,
+                                    face_normals,
                                     wn_data->sharp_edges,
                                     wn_data->sharp_faces,
                                     clnors,
                                     &lnors_spacearr,
                                     corner_normals);
-
-    WeightedNormalDataAggregateItem start_item{};
-    start_item.curr_strength = FACE_STRENGTH_WEAK;
-    items_data = Array<WeightedNormalDataAggregateItem>(lnors_spacearr.spaces.size(), start_item);
   }
-  else {
-    WeightedNormalDataAggregateItem start_item{};
-    start_item.curr_strength = FACE_STRENGTH_WEAK;
-    items_data = Array<WeightedNormalDataAggregateItem>(verts_num, start_item);
-  }
-  wn_data->items_data = items_data;
 
-  switch (mode) {
-    case MOD_WEIGHTEDNORMAL_MODE_FACE:
-      for (const int i : faces.index_range()) {
-        const int face_index = mode_pair[i].index;
-        const float mp_val = mode_pair[i].val;
+  Array<float3> weighted_normals(keep_sharp ? lnors_spacearr.spaces.size() : verts_num);
+  const bool any_nan = has_nan_values(mode_pairs);
 
-        for (const int corner : faces[face_index]) {
-          const int mv_index = corner_verts[corner];
-          const int space_index = keep_sharp ? lnors_spacearr.corner_space_indices[corner] : 0;
+  auto aggregate_by_global_ranks = [&](const Span<int> item_indices,
+                                       const Span<int> rank_by_index) {
+    threading::parallel_for(item_indices.index_range(), 256, [&](const IndexRange range) {
+      InversePowerCache inv_power_cache;
+      Vector<int, 16> ranks;
+      for (const int idx : range) {
+        const int i = item_indices[idx];
+        const Span<int> corners = keep_sharp ? lnors_spacearr.corners_by_space[i].as_span() :
+                                               wn_data->vert_to_corner_map[i];
+        if (corners.is_empty()) {
+          weighted_normals[i] = float3(0.0f);
+          continue;
+        }
+        if (has_vgroup) {
+          const int vert = keep_sharp ? corner_verts[corners.first()] : i;
+          const bool vert_of_group = BKE_defvert_find_index(&wn_data->dvert[vert],
+                                                            wn_data->defgrp_index) != nullptr;
+          if (vert_of_group == wn_data->use_invert_vgroup) {
+            weighted_normals[i] = float3(0.0f);
+            continue;
+          }
+        }
 
-          WeightedNormalDataAggregateItem *item_data = keep_sharp ? &items_data[space_index] :
-                                                                    &items_data[mv_index];
+        ranks.clear();
+        for (const int corner : corners) {
+          ranks.append(rank_by_index[use_face_area ? corner_to_face[corner] : corner]);
+        }
+        std::sort(ranks.begin(), ranks.end());
 
+        WeightedNormalDataAggregateItem item{};
+        item.curr_strength = FACE_STRENGTH_WEAK;
+        for (const int rank : ranks) {
+          const ModePair &pair = mode_pairs[rank];
+          const int face = use_face_area ? pair.index : corner_to_face[pair.index];
           aggregate_item_normal(
-              wnmd, wn_data, item_data, mv_index, face_index, mp_val, use_face_influence);
+              wnmd, wn_data, inv_power_cache, &item, face, pair.val, use_face_influence);
         }
+        if (normalize_v3(item.normal) < CLNORS_VALID_VEC_LEN) {
+          zero_v3(item.normal);
+        }
+        copy_v3_v3(weighted_normals[i], item.normal);
       }
-      break;
-    case MOD_WEIGHTEDNORMAL_MODE_ANGLE:
-    case MOD_WEIGHTEDNORMAL_MODE_FACE_ANGLE:
-      for (int i = 0; i < corner_verts.size(); i++) {
-        const int corner = mode_pair[i].index;
-        const float ml_val = mode_pair[i].val;
-        const int space_index = keep_sharp ? lnors_spacearr.corner_space_indices[corner] : 0;
+    });
+  };
 
-        const int face_index = loop_to_face[corner];
-        const int mv_index = corner_verts[corner];
-        WeightedNormalDataAggregateItem *item_data = keep_sharp ? &items_data[space_index] :
-                                                                  &items_data[mv_index];
-
-        aggregate_item_normal(
-            wnmd, wn_data, item_data, mv_index, face_index, ml_val, use_face_influence);
+  if (any_nan) {
+    qsort(mode_pairs.data(), mode_pairs.size(), sizeof(ModePair), modepair_cmp_by_val_inverse);
+    Array<int> rank_by_index(mode_pairs.size());
+    threading::parallel_for(mode_pairs.index_range(), 4096, [&](const IndexRange range) {
+      for (const int rank : range) {
+        rank_by_index[mode_pairs[rank].index] = rank;
       }
-      break;
-    default:
-      BLI_assert_unreachable();
-  }
-
-  /* Validate computed weighted normals. */
-  for (int item_index : items_data.index_range()) {
-    if (normalize_v3(items_data[item_index].normal) < CLNORS_VALID_VEC_LEN) {
-      zero_v3(items_data[item_index].normal);
-    }
-  }
-
-  if (keep_sharp) {
-    /* Set loop normals for normal computed for each lnor space (smooth fan).
-     * Note that corner_normals is already populated with clnors
-     * (before this modifier is applied, at start of this function),
-     * so no need to recompute them here. */
-    for (int corner = 0; corner < corner_verts.size(); corner++) {
-      const int space_index = lnors_spacearr.corner_space_indices[corner];
-      WeightedNormalDataAggregateItem *item_data = &items_data[space_index];
-      if (!is_zero_v3(item_data->normal)) {
-        copy_v3_v3(corner_normals[corner], item_data->normal);
+    });
+    Array<int> all_items(weighted_normals.size());
+    threading::parallel_for(all_items.index_range(), 4096, [&](const IndexRange range) {
+      for (const int i : range) {
+        all_items[i] = i;
       }
-    }
-
-    bke::mesh::normals_corner_custom_set(positions,
-                                         faces,
-                                         corner_verts,
-                                         corner_edges,
-                                         wn_data->vert_to_face_map,
-                                         wn_data->vert_normals,
-                                         face_normals,
-                                         wn_data->sharp_faces,
-                                         wn_data->sharp_edges,
-                                         corner_normals,
-                                         clnors);
+    });
+    aggregate_by_global_ranks(all_items, rank_by_index);
   }
   else {
-    /* TODO: Ideally, we could add an option to `BKE_mesh_normals_loop_custom_[from_verts_]set()`
-     * to keep current clnors instead of resetting them to default auto-computed ones,
-     * when given new custom normal is zero-vec.
-     * But this is not exactly trivial change, better to keep this optimization for later...
-     */
-    if (!has_vgroup) {
-      /* NOTE: in theory, we could avoid this extra allocation & copying...
-       * But think we can live with it for now,
-       * and it makes code simpler & cleaner. */
-      Array<float3> vert_normals(verts_num, float3(0.0f));
+    /* Fast path: sort each item's small local neighborhood directly without any global sort.
+     * Any item with equal local values falls back to a single legacy qsort to guarantee exact
+     * tie-order parity without double-sorting or duplicating the ModePair array. */
+    threading::EnumerableThreadSpecific<Vector<int>> tied_items_tls;
+    threading::parallel_for(weighted_normals.index_range(), 256, [&](const IndexRange range) {
+      InversePowerCache inv_power_cache;
+      Vector<ModePair, 16> local_pairs;
+      Vector<int> &local_tied = tied_items_tls.local();
+      for (const int i : range) {
+        const Span<int> corners = keep_sharp ? lnors_spacearr.corners_by_space[i].as_span() :
+                                               wn_data->vert_to_corner_map[i];
+        if (corners.is_empty()) {
+          weighted_normals[i] = float3(0.0f);
+          continue;
+        }
+        if (has_vgroup) {
+          const int vert = keep_sharp ? corner_verts[corners.first()] : i;
+          const bool vert_of_group = BKE_defvert_find_index(&wn_data->dvert[vert],
+                                                            wn_data->defgrp_index) != nullptr;
+          if (vert_of_group == wn_data->use_invert_vgroup) {
+            weighted_normals[i] = float3(0.0f);
+            continue;
+          }
+        }
 
-      for (int corner = 0; corner < corner_verts.size(); corner++) {
-        const int mv_index = corner_verts[corner];
-        copy_v3_v3(vert_normals[mv_index], items_data[mv_index].normal);
+        local_pairs.clear();
+        for (const int corner : corners) {
+          local_pairs.append(mode_pairs[use_face_area ? corner_to_face[corner] : corner]);
+        }
+        std::sort(local_pairs.begin(),
+                  local_pairs.end(),
+                  [](const ModePair &a, const ModePair &b) { return a.val > b.val; });
+
+        bool has_local_tie = false;
+        for (int k = 1; k < local_pairs.size(); k++) {
+          if (local_pairs[k - 1].val == local_pairs[k].val) {
+            has_local_tie = true;
+            break;
+          }
+        }
+        if (has_local_tie) {
+          local_tied.append(i);
+          continue;
+        }
+
+        WeightedNormalDataAggregateItem item{};
+        item.curr_strength = FACE_STRENGTH_WEAK;
+        for (const ModePair &pair : local_pairs) {
+          const int face = use_face_area ? pair.index : corner_to_face[pair.index];
+          aggregate_item_normal(
+              wnmd, wn_data, inv_power_cache, &item, face, pair.val, use_face_influence);
+        }
+        if (normalize_v3(item.normal) < CLNORS_VALID_VEC_LEN) {
+          zero_v3(item.normal);
+        }
+        copy_v3_v3(weighted_normals[i], item.normal);
       }
+    });
 
-      bke::mesh::normals_corner_custom_set_from_verts(positions,
-                                                      faces,
-                                                      corner_verts,
-                                                      corner_edges,
-                                                      wn_data->vert_to_face_map,
-                                                      wn_data->vert_normals,
-                                                      face_normals,
-                                                      wn_data->sharp_faces,
-                                                      wn_data->sharp_edges,
-                                                      vert_normals,
-                                                      clnors);
+    Vector<int> tied_items;
+    for (const Vector<int> &local_tied : tied_items_tls) {
+      tied_items.extend(local_tied);
     }
-    else {
-      corner_normals.reinitialize(corner_verts.size());
-      bke::mesh::normals_calc_corners(positions,
-                                      faces,
-                                      corner_verts,
-                                      corner_edges,
-                                      wn_data->vert_to_face_map,
-                                      face_normals,
-                                      wn_data->sharp_edges,
-                                      wn_data->sharp_faces,
-                                      clnors,
-                                      nullptr,
-                                      corner_normals);
+    if (!tied_items.is_empty()) {
+      qsort(mode_pairs.data(), mode_pairs.size(), sizeof(ModePair), modepair_cmp_by_val_inverse);
+      Array<int> rank_by_index(mode_pairs.size());
+      threading::parallel_for(mode_pairs.index_range(), 4096, [&](const IndexRange range) {
+        for (const int rank : range) {
+          rank_by_index[mode_pairs[rank].index] = rank;
+        }
+      });
+      aggregate_by_global_ranks(tied_items, rank_by_index);
+    }
+  }
 
-      for (int corner = 0; corner < corner_verts.size(); corner++) {
-        const int item_index = corner_verts[corner];
-        if (!is_zero_v3(items_data[item_index].normal)) {
-          copy_v3_v3(corner_normals[corner], items_data[item_index].normal);
+  if (keep_sharp || has_vgroup) {
+    /* Keep the previously decoded custom normals when the weighted normal is zero. */
+    threading::parallel_for(corner_verts.index_range(), 4096, [&](const IndexRange range) {
+      for (const int corner : range) {
+        const int i = keep_sharp ? lnors_spacearr.corner_space_indices[corner] :
+                                   corner_verts[corner];
+        if (!is_zero_v3(weighted_normals[i])) {
+          corner_normals[corner] = weighted_normals[i];
         }
       }
-      bke::mesh::normals_corner_custom_set(positions,
-                                           faces,
-                                           corner_verts,
-                                           corner_edges,
-                                           wn_data->vert_to_face_map,
-                                           wn_data->vert_normals,
-                                           face_normals,
-                                           wn_data->sharp_faces,
-                                           wn_data->sharp_edges,
-                                           corner_normals,
-                                           clnors);
-    }
+    });
+    bke::mesh::normals_corner_custom_set_with_spaces(positions,
+                                                     faces,
+                                                     corner_verts,
+                                                     corner_edges,
+                                                     wn_data->vert_to_face_map,
+                                                     face_normals,
+                                                     wn_data->sharp_faces,
+                                                     wn_data->sharp_edges,
+                                                     corner_normals,
+                                                     clnors,
+                                                     lnors_spacearr);
+  }
+  else {
+    bke::mesh::normals_corner_custom_set_from_verts(positions,
+                                                    faces,
+                                                    corner_verts,
+                                                    corner_edges,
+                                                    wn_data->vert_to_face_map,
+                                                    wn_data->vert_normals,
+                                                    face_normals,
+                                                    wn_data->sharp_faces,
+                                                    wn_data->sharp_edges,
+                                                    weighted_normals,
+                                                    clnors);
   }
 }
 
-static void wn_face_area(WeightedNormalModifierData *wnmd, WeightedNormalData *wn_data)
+static void wn_face_area(const WeightedNormalModifierData *wnmd, const WeightedNormalData *wn_data)
 {
   const Span<float3> positions = wn_data->vert_positions;
   const OffsetIndices faces = wn_data->faces;
   const Span<int> corner_verts = wn_data->corner_verts;
+  Array<ModePair> face_area(faces.size());
 
-  ModePair *face_area = MEM_new_array_uninitialized<ModePair>(size_t(faces.size()), __func__);
-
-  ModePair *f_area = face_area;
-  for (const int i : faces.index_range()) {
-    f_area[i].val = bke::mesh::face_area_calc(positions, corner_verts.slice(faces[i]));
-    f_area[i].index = i;
-  }
-
-  qsort(face_area, faces.size(), sizeof(*face_area), modepair_cmp_by_val_inverse);
-
-  wn_data->mode_pair = face_area;
-  apply_weights_vertex_normal(wnmd, wn_data);
+  threading::parallel_for(faces.index_range(), 512, [&](const IndexRange range) {
+    for (const int i : range) {
+      face_area[i] = {bke::mesh::face_area_calc(positions, corner_verts.slice(faces[i])), i};
+    }
+  });
+  apply_weights_vertex_normal(wnmd, wn_data, face_area);
 }
 
-static void wn_corner_angle(WeightedNormalModifierData *wnmd, WeightedNormalData *wn_data)
+static void wn_corner_angle(const WeightedNormalModifierData *wnmd,
+                            const WeightedNormalData *wn_data)
 {
   const Span<float3> positions = wn_data->vert_positions;
   const OffsetIndices faces = wn_data->faces;
   const Span<int> corner_verts = wn_data->corner_verts;
+  Array<ModePair> corner_angle(corner_verts.size());
 
-  ModePair *corner_angle = MEM_new_array_uninitialized<ModePair>(size_t(corner_verts.size()),
-                                                                 __func__);
-
-  for (const int i : faces.index_range()) {
-    const IndexRange face = faces[i];
-    float *index_angle = MEM_new_array_uninitialized<float>(size_t(face.size()), __func__);
-    bke::mesh::face_angles_calc(positions, corner_verts.slice(face), {index_angle, face.size()});
-
-    ModePair *c_angl = &corner_angle[face.start()];
-    float *angl = index_angle;
-    for (int corner = face.start(); corner < face.start() + face.size();
-         corner++, c_angl++, angl++)
-    {
-      c_angl->val = float(M_PI) - *angl;
-      c_angl->index = corner;
+  threading::parallel_for(faces.index_range(), 512, [&](const IndexRange range) {
+    Vector<float, 16> angles;
+    for (const int i : range) {
+      const IndexRange face = faces[i];
+      angles.resize(face.size());
+      bke::mesh::face_angles_calc(positions, corner_verts.slice(face), angles);
+      for (const int corner : face) {
+        corner_angle[corner] = {float(M_PI) - angles[corner - face.start()], corner};
+      }
     }
-    MEM_delete(index_angle);
-  }
-
-  qsort(corner_angle, corner_verts.size(), sizeof(*corner_angle), modepair_cmp_by_val_inverse);
-
-  wn_data->mode_pair = corner_angle;
-  apply_weights_vertex_normal(wnmd, wn_data);
+  });
+  apply_weights_vertex_normal(wnmd, wn_data, corner_angle);
 }
 
-static void wn_face_with_angle(WeightedNormalModifierData *wnmd, WeightedNormalData *wn_data)
+static void wn_face_with_angle(const WeightedNormalModifierData *wnmd,
+                               const WeightedNormalData *wn_data)
 {
   const Span<float3> positions = wn_data->vert_positions;
   const OffsetIndices faces = wn_data->faces;
   const Span<int> corner_verts = wn_data->corner_verts;
+  Array<ModePair> combined(corner_verts.size());
 
-  ModePair *combined = MEM_new_array_uninitialized<ModePair>(size_t(corner_verts.size()),
-                                                             __func__);
-
-  for (const int i : faces.index_range()) {
-    const IndexRange face = faces[i];
-    const Span<int> face_verts = corner_verts.slice(face);
-    const float face_area = bke::mesh::face_area_calc(positions, face_verts);
-    float *index_angle = MEM_new_array_uninitialized<float>(size_t(face.size()), __func__);
-    bke::mesh::face_angles_calc(positions, face_verts, {index_angle, face.size()});
-
-    ModePair *cmbnd = &combined[face.start()];
-    float *angl = index_angle;
-    for (int corner = face.start(); corner < face.start() + face.size(); corner++, cmbnd++, angl++)
-    {
-      /* In this case val is product of corner angle and face area. */
-      cmbnd->val = (float(M_PI) - *angl) * face_area;
-      cmbnd->index = corner;
+  threading::parallel_for(faces.index_range(), 512, [&](const IndexRange range) {
+    Vector<float, 16> angles;
+    for (const int i : range) {
+      const IndexRange face = faces[i];
+      const Span<int> face_verts = corner_verts.slice(face);
+      const float face_area = bke::mesh::face_area_calc(positions, face_verts);
+      angles.resize(face.size());
+      bke::mesh::face_angles_calc(positions, face_verts, angles);
+      for (const int corner : face) {
+        combined[corner] = {(float(M_PI) - angles[corner - face.start()]) * face_area, corner};
+      }
     }
-    MEM_delete(index_angle);
-  }
-
-  qsort(combined, corner_verts.size(), sizeof(*combined), modepair_cmp_by_val_inverse);
-
-  wn_data->mode_pair = combined;
-  apply_weights_vertex_normal(wnmd, wn_data);
+  });
+  apply_weights_vertex_normal(wnmd, wn_data, combined);
 }
 
 static Mesh *modify_mesh(ModifierData *md, const ModifierEvalContext *ctx, Mesh *mesh)
@@ -523,6 +515,9 @@ static Mesh *modify_mesh(ModifierData *md, const ModifierEvalContext *ctx, Mesh 
 
   wn_data.corner_verts = corner_verts;
   wn_data.corner_edges = corner_edges;
+  if (!(wnmd->flag & MOD_WEIGHTEDNORMAL_KEEP_SHARP)) {
+    wn_data.vert_to_corner_map = result->vert_to_corner_map();
+  }
   wn_data.vert_to_face_map = result->vert_to_face_map();
   wn_data.loop_to_face = loop_to_face_map;
   wn_data.clnors = clnors.span;
@@ -551,8 +546,6 @@ static Mesh *modify_mesh(ModifierData *md, const ModifierEvalContext *ctx, Mesh 
       wn_face_with_angle(wnmd, &wn_data);
       break;
   }
-
-  MEM_SAFE_DELETE(wn_data.mode_pair);
 
   result->runtime->is_original_bmesh = false;
 
