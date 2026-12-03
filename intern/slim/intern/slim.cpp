@@ -14,6 +14,9 @@
 #include "BLI_assert.h"
 #include "BLI_math_base.h" /* M_PI */
 
+#include <algorithm>
+#include <cstdlib>
+#include <cstring>
 #include <vector>
 
 #include <Eigen/Geometry>
@@ -760,7 +763,14 @@ inline double computeGlobalScaleInvarianceFactor(Eigen::VectorXd &singularValues
   return 1 / x;
 }
 
-static inline void solve_weighted_arap(SLIMData &s, Eigen::MatrixXd &uv)
+using ArapSolver = Eigen::SimplicialLDLT<Eigen::SparseMatrix<double>>;
+
+static inline void solve_weighted_arap(SLIMData &s,
+                                       Eigen::MatrixXd &uv,
+                                       ArapSolver &solver,
+                                       std::vector<int> &outer_indices,
+                                       std::vector<int> &inner_indices,
+                                       const bool reuse_symbolic)
 {
   BLI_assert(s.valid);
   using namespace Eigen;
@@ -769,9 +779,31 @@ static inline void solve_weighted_arap(SLIMData &s, Eigen::MatrixXd &uv)
   build_linear_system(s, L);
 
   /* Solve. */
-  Eigen::VectorXd Uc;
-  SimplicialLDLT<Eigen::SparseMatrix<double>> solver;
-  Uc = solver.compute(L).solve(s.rhs);
+  if (reuse_symbolic) {
+    BLI_assert(L.rows() == L.cols() && L.isCompressed());
+    const int *outer = L.outerIndexPtr();
+    const int *inner = L.innerIndexPtr();
+    if (outer_indices.size() != size_t(L.outerSize() + 1) ||
+        inner_indices.size() != size_t(L.nonZeros()) ||
+        !std::equal(outer_indices.begin(), outer_indices.end(), outer) ||
+        !std::equal(inner_indices.begin(), inner_indices.end(), inner))
+    {
+      solver.analyzePattern(L);
+      outer_indices.assign(outer, outer + L.outerSize() + 1);
+      inner_indices.clear();
+      if (L.nonZeros() != 0) {
+        inner_indices.assign(inner, inner + L.nonZeros());
+      }
+    }
+    solver.factorize(L);
+  }
+  else {
+    solver.compute(L);
+  }
+  if (solver.info() != Eigen::Success) {
+    throw SlimFailedException();
+  }
+  const Eigen::VectorXd Uc = solver.solve(s.rhs);
 
   for (int i = 0; i < Uc.size(); i++) {
     if (!std::isfinite(Uc(i))) {
@@ -787,6 +819,11 @@ static inline void solve_weighted_arap(SLIMData &s, Eigen::MatrixXd &uv)
 Eigen::MatrixXd slim_solve(SLIMData &data, int iter_num)
 {
   BLI_assert(data.valid);
+  const char *env = std::getenv("BLENDER_VRCHAT_OPT_UV_SLIM_SYMBOLIC_REUSE");
+  const bool reuse_symbolic = !(env && std::strcmp(env, "0") == 0);
+  ArapSolver solver;
+  std::vector<int> outer_indices;
+  std::vector<int> inner_indices;
   Eigen::VectorXd singularValues;
   bool are_pins_present = data.b.rows() > 0;
 
@@ -801,7 +838,7 @@ Eigen::MatrixXd slim_solve(SLIMData &data, int iter_num)
 
     /* Solve Weighted Proxy. */
     update_weights_and_closest_rotations(data, dest_res);
-    solve_weighted_arap(data, dest_res);
+    solve_weighted_arap(data, dest_res, solver, outer_indices, inner_indices, reuse_symbolic);
 
     std::function<double(Eigen::MatrixXd &)> compute_energy_func = [&](Eigen::MatrixXd &aaa) {
       return are_pins_present ? compute_energy(data, aaa, singularValues) :
