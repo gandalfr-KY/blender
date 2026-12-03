@@ -7,6 +7,9 @@
  */
 
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <limits>
 #include <string>
 
 #include "BLI_assert.h"
@@ -204,21 +207,32 @@ void GLTexture::update_sub(int mip,
     return;
   }
 
-  /* If `unpack_row_length` is 0, rows are sequentially stored. Otherwise we unpack data
-   * into a staging block, so the half conversion below doesn't happen on the full input. */
-  const bool do_texture_unpack = !ELEM(unpack_row_length, 0, extent[0]);
+  static const bool use_gl_unpack_row_length = [] {
+    const char *env = std::getenv("BLENDER_VRCHAT_OPT_GL_UPLOAD_ROW_LENGTH");
+    return env == nullptr || std::strcmp(env, "0") != 0;
+  }();
+  const bool convert_half = type == GPU_DATA_FLOAT && is_half_float(format_);
+  const bool convert_short = type == GPU_DATA_INT && format_ == TextureFormat::SINT_16_16;
+  const bool has_strided_rows = !ELEM(unpack_row_length, 0, extent[0]);
+  const bool use_pixel_store = use_gl_unpack_row_length && has_strided_rows &&
+                               ELEM(type_, GPU_TEXTURE_2D, GPU_TEXTURE_2D_ARRAY) &&
+                               !(format_flag_ & GPU_FORMAT_COMPRESSED) && !convert_half &&
+                               !convert_short &&
+                               unpack_row_length <= uint(std::numeric_limits<GLint>::max());
+  const bool do_texture_unpack = has_strided_rows && !use_pixel_store;
 
   /* Unpack `data` if `unpack_row_length` is set. */
   std::unique_ptr<uint8_t, MEM_smart_ptr_deleter<uint8_t>> unpack_buffer = nullptr;
   if (do_texture_unpack) {
     BLI_assert_msg(!(format_flag_ & GPU_FORMAT_COMPRESSED),
                    "Compressed data with unpack_row_length != 0 is not supported.");
-    BLI_assert_msg(extent[2] <= 1,
+    BLI_assert_msg(extent[2] <= 1 || type_ == GPU_TEXTURE_2D_ARRAY,
                    "3D texture data with unpack_row_length != 0 is not supported.");
 
     size_t src_row_stride = unpack_row_length * to_bytesize(format_, type);
     size_t dst_row_stride = max_ii(extent[0], 1) * to_bytesize(format_, type);
-    size_t dst_total_count = dst_row_stride * max_ii(extent[1], 1) * max_ii(extent[2], 1);
+    const size_t row_count = size_t(max_ii(extent[1], 1)) * max_ii(extent[2], 1);
+    size_t dst_total_count = dst_row_stride * row_count;
 
     /* Allocate buffer to size necessary for gather */
     unpack_buffer.reset(
@@ -227,7 +241,7 @@ void GLTexture::update_sub(int mip,
     /* Strided loop; we advance source and destination pointers separately during a gather. */
     const uint8_t *src_ptr = static_cast<const uint8_t *>(data);
     uint8_t *dst_ptr = unpack_buffer.get();
-    for (int y = 0; y < max_ii(extent[1], 1); ++y) {
+    for (size_t row = 0; row < row_count; ++row) {
       std::memcpy(dst_ptr, src_ptr, dst_row_stride);
       src_ptr += src_row_stride;
       dst_ptr += dst_row_stride;
@@ -242,7 +256,7 @@ void GLTexture::update_sub(int mip,
 
   /* If `data` is float and target storage is half, convert to half */
   std::unique_ptr<uint16_t, MEM_smart_ptr_deleter<uint16_t>> clamped_half_buffer = nullptr;
-  if (type == GPU_DATA_FLOAT && is_half_float(format_)) {
+  if (convert_half) {
     size_t dst_pixel_count = max_ii(extent[0], 1) * max_ii(extent[1], 1) * max_ii(extent[2], 1);
     size_t dst_total_count = to_component_len(format_) * dst_pixel_count;
 
@@ -278,7 +292,7 @@ void GLTexture::update_sub(int mip,
   /* TextureFormat::SINT_16_16 formats with integer data does not seem to work correctly in all GPU
    * drivers, so convert to short and use GL_SHORT. */
   std::unique_ptr<int16_t, MEM_smart_ptr_deleter<int16_t>> short_buffer = nullptr;
-  if (type == GPU_DATA_INT && format_ == TextureFormat::SINT_16_16) {
+  if (convert_short) {
     size_t dst_pixel_count = max_ii(extent[0], 1) * max_ii(extent[1], 1) * max_ii(extent[2], 1);
     size_t dst_total_count = to_component_len(format_) * dst_pixel_count;
 
@@ -309,9 +323,16 @@ void GLTexture::update_sub(int mip,
   const int dimensions = this->dimensions_count();
   GLenum gl_format = to_gl_data_format(format_);
 
+  if (use_pixel_store) {
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, GLint(unpack_row_length));
+  }
+
   /* Some drivers have issues with cubemap & glTextureSubImage3D even if it is correct. */
   if (GLContext::direct_state_access_support && (type_ != GPU_TEXTURE_CUBE)) {
     this->update_sub_direct_state_access(mip, offset, extent, gl_format, gl_type, data);
+    if (use_pixel_store) {
+      glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+    }
     return;
   }
 
@@ -354,6 +375,9 @@ void GLTexture::update_sub(int mip,
     }
   }
 
+  if (use_pixel_store) {
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+  }
   has_pixels_ = true;
 }
 
