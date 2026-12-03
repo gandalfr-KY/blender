@@ -9,6 +9,7 @@
  * allocate and free of all library data
  */
 
+#include <algorithm>
 #include <cctype>
 #include <cstddef>
 #include <cstdio>
@@ -1824,6 +1825,16 @@ void id_sort_by_name(ListBaseT<ID> *lb, ID *id, ID *id_sorting_hint)
 
   BLI_remlink(lb, id);
 
+  static const bool enabled = []() {
+    const char *env = std::getenv("BLENDER_VRCHAT_OPT_ID_SORT_BSEARCH");
+    return !(env && std::strcmp(env, "0") == 0);
+  }();
+  ID *last = static_cast<ID *>(lb->last);
+  if (enabled && last->lib == id->lib && BLI_strcasecmp(last->name, id->name) < 0) {
+    BLI_insertlinkafter(lb, last, id);
+    return;
+  }
+
   /* Check if we can actually insert id before or after id_sorting_hint, if given. */
   if (!ELEM(id_sorting_hint, nullptr, id) && id_sorting_hint->lib == id->lib) {
     BLI_assert(BLI_findindex(lb, id_sorting_hint) >= 0);
@@ -1893,11 +1904,27 @@ void id_sort_by_name(ListBaseT<ID> *lb, ID *id, ID *id_sorting_hint)
    * Otherwise, we already know that it points to an item lower-or-equal-than the one we want to
    * insert, no need to redo the check for that one.
    * So we can increment that index in any case. */
-  for (item_array_index++; item_array_index < ID_SORT_STEP_SIZE; item_array_index++) {
-    idtest = static_cast<ID *>(item_array[item_array_index]);
-    if (BLI_strcasecmp(idtest->name, id->name) > 0) {
-      BLI_insertlinkbefore(lb, idtest, id);
-      break;
+  item_array_index++;
+  if (enabled && item_array_index < ID_SORT_STEP_SIZE) {
+    void **end = item_array + ID_SORT_STEP_SIZE;
+    void **position = std::upper_bound(
+        item_array + item_array_index, end, id, [](const ID *value, const void *item) {
+          return BLI_strcasecmp(static_cast<const ID *>(item)->name, value->name) > 0;
+        });
+    if (position != end) {
+      BLI_insertlinkbefore(lb, static_cast<ID *>(*position), id);
+      return;
+    }
+    idtest = static_cast<ID *>(end[-1]);
+    item_array_index = ID_SORT_STEP_SIZE;
+  }
+  else {
+    for (; item_array_index < ID_SORT_STEP_SIZE; item_array_index++) {
+      idtest = static_cast<ID *>(item_array[item_array_index]);
+      if (BLI_strcasecmp(idtest->name, id->name) > 0) {
+        BLI_insertlinkbefore(lb, idtest, id);
+        break;
+      }
     }
   }
   if (item_array_index == ID_SORT_STEP_SIZE) {
