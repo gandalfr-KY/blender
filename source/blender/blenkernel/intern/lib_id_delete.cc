@@ -333,7 +333,8 @@ static size_t id_delete(Main *bmain, Set<ID *> &ids_to_delete, const BKEIDDelete
             process_id_to_delete(&bmain->shapekeys.cast<ID>(), &shape_key->id);
           }
 
-          keep_looping = true;
+          /* A library can be visited after some of the data-blocks it owns. */
+          keep_looping |= GS(id_iter->name) == ID_LI;
         }
       }
       FOREACH_MAIN_LISTBASE_ID_END;
@@ -357,14 +358,16 @@ static size_t id_delete(Main *bmain, Set<ID *> &ids_to_delete, const BKEIDDelete
    * clean this up and shrink the vector accordingly. */
   bke::library::main_cleanup_parent_archives(*bmain);
 
-  /* Since we removed IDs from Main, their own other IDs usages need to be removed 'manually'. */
+  /* Remove outgoing usages from the removed IDs. Only the owners of those usages would be
+   * tagged by the relink callback, and those owners are about to be freed. */
   Vector<ID *> cleanup_ids{ids_to_delete.begin(), ids_to_delete.end()};
   BKE_libblock_relink_multiple(
       bmain,
       cleanup_ids,
       ID_REMAP_TYPE_CLEANUP,
       id_remapper,
-      (ID_REMAP_FORCE_INTERNAL_RUNTIME_POINTERS | ID_REMAP_SKIP_USER_CLEAR));
+      (ID_REMAP_FORCE_INTERNAL_RUNTIME_POINTERS | ID_REMAP_SKIP_USER_CLEAR |
+       ID_REMAP_SKIP_UPDATE_TAGGING));
   cleanup_ids.clear();
 
   /* Now we can safely mark that ID as not being in Main database anymore. */

@@ -211,6 +211,8 @@ void BKE_libblock_relink_multiple(Main *bmain,
  * currently only used in Scene/Object/Collection duplication code.
  */
 void BKE_libblock_relink_to_newid(Main *bmain, ID *id, int remap_flag) ATTR_NONNULL();
+/** Relink the duplicated roots and their newly duplicated dependencies together. */
+void BKE_libblock_relink_to_newid_multiple(Main *bmain, Span<ID *> root_ids, int remap_flag);
 
 using BKE_library_free_notifier_reference_cb = void (*)(const void *);
 using BKE_library_remap_editor_id_reference_cb = void (*)(const bke::id::IDRemapper &mappings);
