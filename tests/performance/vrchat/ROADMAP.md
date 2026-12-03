@@ -109,7 +109,7 @@
 
 以下の `BLENDER_VRCHAT_OPT_*` フラグは A/B 検証時に使用した。採用した最適化は整理コミットで恒久統合し、フラグは撤去済み。
 
-Phase 1〜4 で採用した 9 件の `BLENDER_VRCHAT_OPT_*` 最適化は、すべてデフォルトで有効。A/B テストやトラブルシューティングでは、対象の環境変数を `0` に設定すると個別に無効にできる（例 `BLENDER_VRCHAT_OPT_OFFSCREEN_POOL=0`）。
+Phase 1〜4 で採用した 9 件の最適化は、すべて恒久統合済み。
 
 | Phase | フラグ | 主な実測結果 | コミット件名 |
 | --- | --- | --- | --- |
@@ -176,8 +176,6 @@ Phase 1〜4 で採用した 9 件の `BLENDER_VRCHAT_OPT_*` 最適化は、す�
 
 **進捗ステータス**　`vrchat/world-performance` で 10 件を採用、2 件を撤回、1 件を保留。
 
-採用した最適化はすべてデフォルトで有効。A/B テストやトラブルシューティングでは、対象の環境変数に `=0` を指定すると個別に無効にできる（例 `BLENDER_VRCHAT_OPT_KDTREE_FAST_BALANCE=0`）。
-
 ### 基盤データ構造と Undo
 
 - `BLENDER_VRCHAT_OPT_KDTREE_FAST_BALANCE`（`a42236af`、`source/blender/blenlib/BLI_kdtree.hh`）。従来の同値要素の順序を維持しつつ、`std::nth_element` を使い、4,096 要素以上で木の構築を並列化する。100K ランダム点は 13.29 → 2.84 ms（**−78.6%、4.7 倍速**）、100K 均一格子は 12.49 → 3.84 ms（**−69.3%、3.3 倍速**）、`remove_doubles_64k` は **−3.2%**。結果は完全一致。
@@ -212,8 +210,6 @@ Phase 1〜4 で採用した 9 件の `BLENDER_VRCHAT_OPT_*` 最適化は、す�
 以下の `BLENDER_VRCHAT_OPT_*` フラグは A/B 検証時に使用した。採用した最適化は整理コミットで恒久統合し、フラグは撤去済み。
 
 **進捗ステータス**　`vrchat/world-performance` で 9 件を採用、撤回は 0 件。全 9 件で A/B の結果が完全一致。
-
-採用した最適化はすべてデフォルトで有効。A/B テストやトラブルシューティングでは、対象の環境変数に `=0` を指定すると個別に無効にできる（例 `BLENDER_VRCHAT_OPT_LIB_QUERY_INDIRECT_FAST=0`）。
 
 ### ID とオブジェクトの一括操作
 
@@ -293,3 +289,11 @@ Phase 1〜4 で採用した 9 件の `BLENDER_VRCHAT_OPT_*` 最適化は、す�
    - `decimate_64k_to_20pct` は 928.73 → 779.24 ms（**−16.1%**、ビット単位で一致）。
    - `tangents_uv_64k` は 19.01 → 17.57 ms（**−7.6%**、ビット単位で一致）。
    - `subsurf_16k_lvl2_noattr` は 30.23 → 28.97 ms（**−4.2%**、ビット単位で一致）。
+
+## Wave 6（撤回ゲート適用＋Tier 2 集中回収）
+
+- **ワークフロースキル化**（`00bd7fb5`）。`.agents/skills/vrchat-perf-workflow/SKILL.md` を配置し、最大 5 ループの継続／停止判定を緩和した。リファクタリングの Tier 1〜3、撤回ゲート、Phase 7 の自己評価ループを定めた。
+- **撤回ゲートと整理**（`632c7b2e`）。効果が実測のノイズ域か未計測だった ImBuf の行単位変換フック（`colormanagement.cc`、`conversion.cc`）とロックフリーのネイティブ `realloc` を撤回し、約 200 行を削減した。`scaling.cc` の AVX2 行スケーリングは維持した。撤回後は `pixels_get_4k` が **−12.0%**、`scale_down_byte_4k` が **−4.3%**、`float_to_byte_tga_4k` が **−3.7%** と短縮し、出力はビット単位で一致した。`mesh_normals.cc` の三角形／四角形の Newell 展開と `subdiv_eval.cc` の UV 粒度 `64` は、撤回するとそれぞれ **+10.9%**、**+2.7%** 退行したため維持した。ロードマップから旧無効化フラグの案内を削除した。
+- **glTF エクスポート・インポートの Tier 2 最適化**（`a7b9a445`）。CPython C API の最終 Neon 監査を経た `_bl_io_accel.gltf_traverse` を追加した。ソート済みスキーマ走査、ライブな list／dict への再入時の挙動一致、`"__dict__"` のインターン化、Python フォールバックに対応する。`encode_image.py` と `image.py` では、未変更の 8-bit RGB／RGBA PNG のチャンクを検証する（`IHDR` の CRC、非空の `IDAT`、EOF の `IEND`）。`library=` 付きのパス解決と `AUTO`／WebP のガードを備え、全 32 枚の PNG の全デコードを回避した。
+  - `world_walkthrough/large`（7,814 オブジェクト）の対 Wave 5 ベースライン 3 反復中央値で、`glb_export` は 1097.98 → 744.75 ms（**−32.2%、1.47 倍速**）。SHA-256 `c7977198...` でビット単位の完全一致を確認し、全 32 枚で PNG のデコードを回避した。
+- **撤回ゲートで見送った Tier 2 実験**。 `uv_pack` の Loop 2（+4.1〜+4.8%、2 ループ連続で有意な改善がなく停止）、`readfile.cc` の ID カウント 1 パス化（約 0.08 ms のノイズ域）、`bmesh_decimate_collapse.cc` の quadric 並列化（+0.8%）はいずれもコード非採用。大幅改善に向け、それぞれ階層ブロードフェーズ、In-Place Main 差分、フラット配列 QEM を Tier 3 候補とした。
