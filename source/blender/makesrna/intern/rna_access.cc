@@ -5231,7 +5231,7 @@ bool RNA_property_collection_lookup_id_name(PointerRNA *ptr,
                                             PointerRNA *r_ptr,
                                             int *r_index)
 {
-  if (!BKE_main_id_lookup_enabled() || !key) {
+  if (!key) {
     return false;
   }
 

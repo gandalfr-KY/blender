@@ -8,8 +8,6 @@
 
 #include <cctype>
 #include <cfloat>
-#include <cstdlib>
-#include <cstring>
 #include <ctime>
 
 #include "AS_asset_library.hh"
@@ -1006,10 +1004,6 @@ bool editmode_enter(bContext *C, int flag)
 
 static wmOperatorStatus editmode_toggle_exec(bContext *C, wmOperator *op)
 {
-  static const bool fast_path = [] {
-    const char *value = BLI_getenv("BLENDER_VRCHAT_OPT_MODE_SET_FAST_PATH");
-    return !(value && STREQ(value, "0"));
-  }();
   Main *bmain = CTX_data_main(C);
   Scene *scene = CTX_data_scene(C);
   View3D *v3d = CTX_wm_view3d(C);
@@ -1049,7 +1043,7 @@ static wmOperatorStatus editmode_toggle_exec(bContext *C, wmOperator *op)
         if ((ob != obact) && (ob->type == obact->type)) {
           /* An object can have the edit flag without an edit mesh, or share an edit mesh
            * without the flag. Keep both cases on the normal exit path. */
-          if (fast_path && ob->type == OB_MESH && !(ob->mode & OB_MODE_EDIT) &&
+          if (ob->type == OB_MESH && ob->data != nullptr && !(ob->mode & OB_MODE_EDIT) &&
               !id_cast<const Mesh *>(ob->data)->runtime->edit_mesh)
           {
             continue;

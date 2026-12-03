@@ -13,7 +13,6 @@
 #include <cctype>
 #include <cstddef>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <optional>
 
@@ -1825,12 +1824,8 @@ void id_sort_by_name(ListBaseT<ID> *lb, ID *id, ID *id_sorting_hint)
 
   BLI_remlink(lb, id);
 
-  static const bool enabled = []() {
-    const char *env = std::getenv("BLENDER_VRCHAT_OPT_ID_SORT_BSEARCH");
-    return !(env && std::strcmp(env, "0") == 0);
-  }();
   ID *last = static_cast<ID *>(lb->last);
-  if (enabled && last->lib == id->lib && BLI_strcasecmp(last->name, id->name) < 0) {
+  if (last->lib == id->lib && BLI_strcasecmp(last->name, id->name) < 0) {
     BLI_insertlinkafter(lb, last, id);
     return;
   }
@@ -1905,7 +1900,7 @@ void id_sort_by_name(ListBaseT<ID> *lb, ID *id, ID *id_sorting_hint)
    * insert, no need to redo the check for that one.
    * So we can increment that index in any case. */
   item_array_index++;
-  if (enabled && item_array_index < ID_SORT_STEP_SIZE) {
+  if (item_array_index < ID_SORT_STEP_SIZE) {
     void **end = item_array + ID_SORT_STEP_SIZE;
     void **position = std::upper_bound(
         item_array + item_array_index, end, id, [](const ID *value, const void *item) {

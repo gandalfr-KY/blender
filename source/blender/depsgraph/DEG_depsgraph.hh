@@ -86,6 +86,9 @@ void DEG_graph_replace_owners(Depsgraph *depsgraph,
                               Scene *scene,
                               ViewLayer *view_layer);
 
+/** Mark expanded evaluated copies for sync before rebuilding an idle graph. */
+void DEG_graph_mark_cows_for_sync_before_rebuild(Depsgraph *depsgraph);
+
 /** Free graph's contents and graph itself. */
 void DEG_graph_free(Depsgraph *graph);
 

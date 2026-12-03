@@ -134,15 +134,6 @@ struct BArrayCustomData {
   Map<eCustomDataType, Vector<BArrayState *>> trivial_arrays;
 };
 
-static bool editmesh_undo_reuse_enabled()
-{
-  static const bool enabled = [] {
-    const char *value = BLI_getenv("BLENDER_VRCHAT_OPT_EDITMESH_UNDO_REUSE");
-    return !(value && STREQ(value, "0"));
-  }();
-  return enabled;
-}
-
 enum TopologyArray : uint8_t {
   FaceOffsets = 1 << 0,
   EdgeVerts = 1 << 1,
@@ -635,7 +626,7 @@ static void um_arraystore_compact(UndoMesh *um, const UndoMesh *um_ref)
 
   /* Keep the connectivity arrays in their immutable, implicitly shared mesh storage. A
    * matching step can share them without packing and unpacking the same array-store data. */
-  um->shared_topology_mask = editmesh_undo_reuse_enabled() ? keep_live_topology(*mesh, um_ref) : 0;
+  um->shared_topology_mask = keep_live_topology(*mesh, um_ref);
 
   /* Compacting can be time consuming, run in parallel.
    *

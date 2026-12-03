@@ -342,14 +342,13 @@ void deg_graph_flush_updates(Depsgraph *graph)
   if (graph->entry_tags.is_empty()) {
     return;
   }
-  const bool sparse_enabled = Depsgraph::sparse_update_enabled();
-  graph->sparse_pass = sparse_enabled && graph->sparse_update_supported() &&
+  graph->sparse_pass = graph->sparse_update_supported() &&
                        graph->entry_tags.size() <= graph->sparse_operation_limit() &&
                        graph->sparse_pending_operations.size() <= graph->sparse_operation_limit();
   /* Reset scheduling and component state from the last pass. */
   flush_prepare(graph);
   graph->sparse_dirty_ids.clear();
-  if (sparse_enabled && !graph->sparse_initialized) {
+  if (!graph->sparse_initialized) {
     for (const int i : graph->operations.index_range()) {
       graph->operations[i]->sparse_graph_order = i;
     }
@@ -378,9 +377,7 @@ void deg_graph_flush_updates(Depsgraph *graph)
       IDNode *id_node = comp_node->owner;
       if (id_node->custom_flags != ID_STATE_MODIFIED) {
         id_node->custom_flags = ID_STATE_MODIFIED;
-        if (sparse_enabled) {
-          graph->sparse_dirty_ids.append(id_node);
-        }
+        graph->sparse_dirty_ids.append(id_node);
       }
       flush_handle_component_node(graph, id_node, comp_node, &queue);
       /* Flush to nodes along links. */

@@ -139,7 +139,6 @@ struct Depsgraph {
   {
     return operations.size() / 4;
   }
-  static bool sparse_update_enabled();
 
   /* Convenience Data ................... */
 

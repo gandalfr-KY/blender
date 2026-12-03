@@ -236,15 +236,6 @@ void Depsgraph::add_entry_tag(OperationNode *node)
   entry_tags.add(node);
 }
 
-bool Depsgraph::sparse_update_enabled()
-{
-  static const bool enabled = [] {
-    const char *value = BLI_getenv("BLENDER_VRCHAT_OPT_DEG_SPARSE");
-    return !(value && STREQ(value, "0"));
-  }();
-  return enabled;
-}
-
 bool Depsgraph::sparse_update_supported() const
 {
   return sparse_initialized && !need_update_relations && !need_update_nodes_visibility &&
@@ -321,6 +312,18 @@ void DEG_graph_replace_owners(Depsgraph *depsgraph,
 
   if (do_update_register) {
     deg::register_graph(deg_graph);
+  }
+}
+
+void DEG_graph_mark_cows_for_sync_before_rebuild(Depsgraph *depsgraph)
+{
+  deg::Depsgraph *deg_graph = reinterpret_cast<deg::Depsgraph *>(depsgraph);
+  for (deg::IDNode *id_node : deg_graph->id_nodes) {
+    if (deg::deg_eval_copy_is_needed(id_node->id_type) && id_node->id_cow != nullptr &&
+        id_node->id_cow != id_node->id_orig && deg::deg_eval_copy_is_expanded(id_node->id_cow))
+    {
+      id_node->id_cow->recalc |= ID_RECALC_SYNC_TO_EVAL;
+    }
   }
 }
 

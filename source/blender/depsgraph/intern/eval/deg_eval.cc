@@ -528,26 +528,24 @@ void deg_evaluate_on_refresh(Depsgraph *graph)
     deg_eval_stats_aggregate(graph);
   }
 
-  if (Depsgraph::sparse_update_enabled()) {
-    graph->sparse_pending_operations.clear();
-    auto keep_pending = [&](OperationNode *node) {
-      if ((node->flag & DEPSOP_FLAG_NEEDS_UPDATE) &&
-          graph->sparse_pending_operations.size() <= graph->sparse_operation_limit())
-      {
-        graph->sparse_pending_operations.add(node);
-      }
-    };
-    for (OperationNode *node : state.operations) {
-      node->scheduled = false;
-      keep_pending(node);
+  graph->sparse_pending_operations.clear();
+  auto keep_pending = [&](OperationNode *node) {
+    if ((node->flag & DEPSOP_FLAG_NEEDS_UPDATE) &&
+        graph->sparse_pending_operations.size() <= graph->sparse_operation_limit())
+    {
+      graph->sparse_pending_operations.add(node);
     }
-    /* Include operations tagged by evaluation callbacks. */
-    for (OperationNode *node : graph->entry_tags) {
-      keep_pending(node);
-    }
-    graph->sparse_initialized = graph->sparse_pending_operations.size() <=
-                                graph->sparse_operation_limit();
+  };
+  for (OperationNode *node : state.operations) {
+    node->scheduled = false;
+    keep_pending(node);
   }
+  /* Include operations tagged by evaluation callbacks. */
+  for (OperationNode *node : graph->entry_tags) {
+    keep_pending(node);
+  }
+  graph->sparse_initialized = graph->sparse_pending_operations.size() <=
+                              graph->sparse_operation_limit();
 
   /* Clear any uncleared tags. */
   deg_graph_clear_tags(graph);

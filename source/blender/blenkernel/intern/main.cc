@@ -43,6 +43,8 @@
 #include "IMB_imbuf.hh"
 #include "IMB_imbuf_types.hh"
 
+#include "GPU_framebuffer.hh"
+
 #include "RE_pipeline.h"
 
 namespace blender {
@@ -85,20 +87,9 @@ struct MainIDLookupIndex {
   Map<short, IDListNameIndex> lists;
 };
 
-bool BKE_main_id_lookup_enabled()
-{
-  static const bool enabled = [] {
-    const char *value = BLI_getenv("BLENDER_VRCHAT_OPT_RNA_NAME_INDEX");
-    return !(value && STREQ(value, "0"));
-  }();
-  return enabled;
-}
-
 void BKE_main_id_lookup_tag_dirty(const short id_type)
 {
-  if (BKE_main_id_lookup_enabled()) {
-    ++id_lookup_revisions[BKE_idtype_idcode_to_index(id_type)];
-  }
+  ++id_lookup_revisions[BKE_idtype_idcode_to_index(id_type)];
 }
 
 uint64_t BKE_main_id_lookup_revision(const short id_type)
@@ -109,12 +100,10 @@ uint64_t BKE_main_id_lookup_revision(const short id_type)
 
 void BKE_main_id_lookup_clear(Main &bmain)
 {
-  if (BKE_main_id_lookup_enabled()) {
-    std::lock_guard lock(id_lookup_mutex);
-    MEM_SAFE_DELETE(bmain.id_lookup_index);
-    /* Collection object name indexes also depend on names read in bulk (e.g. undo). */
-    BKE_main_id_lookup_tag_dirty(ID_OB);
-  }
+  std::lock_guard lock(id_lookup_mutex);
+  MEM_SAFE_DELETE(bmain.id_lookup_index);
+  /* Collection object name indexes also depend on names read in bulk (e.g. undo). */
+  BKE_main_id_lookup_tag_dirty(ID_OB);
 }
 
 ID *BKE_main_id_lookup(Main &bmain,
@@ -196,6 +185,7 @@ void BKE_main_clear(Main &bmain)
 {
   /* Also call when reading a file, erase all, etc */
   RE_InvalidatePipelineDepsgraphs(&bmain);
+  GPU_offscreen_pool_invalidate();
   BKE_main_id_lookup_clear(bmain);
 
   /* Since we are removing whole main, no need to bother 'properly' (and slowly) removing each ID

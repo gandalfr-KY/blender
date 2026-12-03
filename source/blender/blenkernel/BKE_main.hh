@@ -761,7 +761,6 @@ const char *BKE_main_blendfile_path_from_library(const Library &library);
 ListBaseT<ID> *which_libbase(Main *bmain, short type);
 
 /** Lazy ordered name lookup for a Main ID list. */
-bool BKE_main_id_lookup_enabled();
 void BKE_main_id_lookup_tag_dirty(short id_type);
 uint64_t BKE_main_id_lookup_revision(short id_type);
 void BKE_main_id_lookup_clear(Main &bmain);
