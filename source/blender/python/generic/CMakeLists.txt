@@ -11,6 +11,7 @@ set(INC_SYS
 )
 
 set(SRC
+  bl_io_accel.cc
   bl_math_py_api.cc
   blf_py_api.cc
   bpy_threads.cc
@@ -21,6 +22,7 @@ set(SRC
   py_capi_utils.cc
   python_compat.cc
 
+  bl_io_accel.hh
   bl_math_py_api.hh
   blf_py_api.hh
   idprop_py_api.hh

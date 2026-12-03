@@ -9,6 +9,12 @@ import time
 import bpy
 import sys
 import traceback
+from functools import partial
+
+try:
+    import _bl_io_accel
+except ImportError:
+    _bl_io_accel = None
 
 from ...io.exp import export as gltf2_io_export
 from ...io.exp import draco as gltf2_io_draco_compression_extension
@@ -517,6 +523,19 @@ _ALLOWED_EMPTY_COLLECTIONS_IF_ANIMATED = {
 
 def __fix_json(obj, export_settings, passthrough_extensions=()):
     include_value = __should_include_json_value_fast
+    if _bl_io_accel is not None:
+        return _bl_io_accel.gltf_fix_json(
+            obj,
+            passthrough_extensions,
+            export_settings['gltf_need_to_keep_extension_declaration'],
+            partial(include_value, export_settings=export_settings),
+            partial(
+                __fix_json_recursive,
+                export_settings=export_settings,
+                passthrough_extensions=passthrough_extensions,
+                include_value=include_value,
+            ),
+        )
     if not export_settings['gltf_user_extensions']:
         def fix(value):
             value_type = type(value)

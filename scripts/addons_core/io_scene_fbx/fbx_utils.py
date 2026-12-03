@@ -550,6 +550,14 @@ def fast_first_axis_unique(ar, return_unique=True, return_index=False, return_in
     if ar.dtype.kind == 'f':
         ar[ar == -0.0] = 0.0
 
+    if (_fbx_unique_rows is not None and return_unique and return_inverse and
+            not return_index and not return_counts and type(ar) is np.ndarray and ar.flags.c_contiguous):
+        rows = _fbx_unique_rows(ar)
+        if rows is not None:
+            unique, inverse = rows
+            return (np.frombuffer(unique, dtype=ar.dtype).reshape(-1, *ar.shape[1:]),
+                    np.frombuffer(inverse, dtype=np.int32).astype(np.intp, copy=True))
+
     # It's a bit annoying that the unique array is always calculated even when it might not be needed, but it is
     # generally insignificant compared to the cost of sorting.
     result = np.unique(fast_first_axis_flat(ar), return_index=return_index,
@@ -886,7 +894,7 @@ def get_blenderID_key(bid):
     if isinstance(bid, Iterable):
         return "|".join("B" + e.rna_type.name + "#" + get_bid_name(e) for e in bid)
     else:
-        return "B" + bid.rna_type.name + "#" + get_bid_name(bid)
+        return f"B{bid.rna_type.name}#{get_bid_name(bid)}"
 
 
 def get_blenderID_name(bid):
@@ -1122,6 +1130,35 @@ def _elem_props_set(elem, ptype, name, value, flags):
             getattr(p, callback)(val)
 
 
+_fbx_unique_rows = None
+if encode_bin.FBXElem is not encode_bin._PythonFBXElem:
+    _native = encode_bin._bl_io_accel
+    _fbx_unique_rows = getattr(_native, "fbx_unique_rows", None)
+    elem_empty = _native.fbx_elem_child
+    elem_data_single_bool = _native.fbx_elem_single_bool
+    elem_data_single_char = _native.fbx_elem_single_char
+    elem_data_single_int8 = _native.fbx_elem_single_int8
+    elem_data_single_int16 = _native.fbx_elem_single_int16
+    elem_data_single_int32 = _native.fbx_elem_single_int32
+    elem_data_single_int64 = _native.fbx_elem_single_int64
+    elem_data_single_float32 = _native.fbx_elem_single_float32
+    elem_data_single_float64 = _native.fbx_elem_single_float64
+    elem_data_single_bytes = _native.fbx_elem_single_bytes
+    elem_data_single_string = _native.fbx_elem_single_string
+    elem_data_single_string_unicode = _native.fbx_elem_single_string_unicode
+    elem_data_single_bool_array = _native.fbx_elem_single_bool_array
+    elem_data_single_byte_array = _native.fbx_elem_single_byte_array
+    elem_data_single_int32_array = _native.fbx_elem_single_int32_array
+    elem_data_single_int64_array = _native.fbx_elem_single_int64_array
+    elem_data_single_float32_array = _native.fbx_elem_single_float32_array
+    elem_data_single_float64_array = _native.fbx_elem_single_float64_array
+    FBX_PROPERTIES_DEFINITIONS = {
+        key: (*definition[:2], *(getattr(encode_bin.FBXElem, name) for name in definition[2:]))
+        for key, definition in FBX_PROPERTIES_DEFINITIONS.items()
+    }
+    _elem_props_set = _native.fbx_elem_prop
+
+
 def _elem_props_flags(animatable, animated, custom):
     # XXX: There are way more flags, see
     #      http://help.autodesk.com/view/FBX/2015/ENU/?guid=__cpp_ref_class_fbx_property_flags_html
@@ -1160,13 +1197,11 @@ def elem_props_template_init(templates, template_type):
     """
     Init a writing template of given type, for *one* element's properties.
     """
-    ret = {}
     tmpl = templates.get(template_type)
-    if tmpl is not None:
-        written = tmpl.written[0]
-        props = tmpl.properties
-        ret = {name: [val, ptype, anim, written] for name, (val, ptype, anim) in props.items()}
-    return ret
+    if tmpl is None:
+        return None, None
+    props = tmpl.properties
+    return props, None if tmpl.written[0] else props.copy()
 
 
 def elem_props_template_set(template, elem, ptype_name, name, value, animatable=False, animated=False):
@@ -1175,18 +1210,22 @@ def elem_props_template_set(template, elem, ptype_name, name, value, animatable=
     Note it is important to not give iterators as value, here!
     """
     ptype = FBX_PROPERTIES_DEFINITIONS[ptype_name]
-    if len(ptype) > 3:
+    field_count = len(ptype)
+    if field_count > 3:
         value = tuple(value)
-    tmpl_val, tmpl_ptype, tmpl_animatable, tmpl_written = template.get(name, (None, None, False, False))
+    defaults, pending = template
+    default = defaults.get(name) if defaults is not None and not animated else None
     # Note animatable flag from template takes precedence over given one, if applicable.
     # However, animated properties are always written, since they cannot match their template!
-    if tmpl_ptype is not None and not animated:
-        if (tmpl_written and
-            ((len(ptype) == 3 and (tmpl_val, tmpl_ptype) == (value, ptype_name)) or
-             (len(ptype) > 3 and (tuple(tmpl_val), tmpl_ptype) == (value, ptype_name)))):
+    if default is not None:
+        tmpl_val, tmpl_ptype, tmpl_animatable = default
+        if ((pending is None or name not in pending) and
+            ((field_count == 3 and (tmpl_val, tmpl_ptype) == (value, ptype_name)) or
+             (field_count > 3 and (tuple(tmpl_val), tmpl_ptype) == (value, ptype_name)))):
             return  # Already in template and same value.
         _elem_props_set(elem, ptype, name, value, _elem_props_flags(tmpl_animatable, animated, False))
-        template[name][3] = True
+        if pending is not None:
+            pending.pop(name, None)
     else:
         _elem_props_set(elem, ptype, name, value, _elem_props_flags(animatable, animated, False))
 
@@ -1199,11 +1238,11 @@ def elem_props_template_finalize(template, elem):
     subtypes in each and every elements, if they are not overridden by that element.
     Yes, hairy, FBX that is to say. When they could easily support several subtypes per template... :(
     """
-    for name, (value, ptype_name, animatable, written) in template.items():
-        if written:
-            continue
-        ptype = FBX_PROPERTIES_DEFINITIONS[ptype_name]
-        _elem_props_set(elem, ptype, name, value, _elem_props_flags(animatable, False, False))
+    pending = template[1]
+    if pending:
+        for name, (value, ptype_name, animatable) in pending.items():
+            ptype = FBX_PROPERTIES_DEFINITIONS[ptype_name]
+            _elem_props_set(elem, ptype, name, value, _elem_props_flags(animatable, False, False))
 
 
 # ##### Templates #####

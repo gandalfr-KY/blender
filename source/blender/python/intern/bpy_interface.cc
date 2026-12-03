@@ -67,6 +67,7 @@
 
 /* `inittab` initialization functions. */
 #include "../bmesh/bmesh_py_api.hh"
+#include "../generic/bl_io_accel.hh"
 #include "../generic/bl_math_py_api.hh"
 #include "../generic/blf_py_api.hh"
 #include "../generic/idprop_py_api.hh"
@@ -330,6 +331,7 @@ static _inittab bpy_internal_modules[] = {
     {"_bpy_path", BPyInit__bpy_path},
     {"blf", BPyInit_blf},
     {"bl_math", BPyInit_bl_math},
+    {"_bl_io_accel", PyInit__bl_io_accel},
     {"imbuf", BPyInit_imbuf},
     {"bmesh", BPyInit_bmesh},
 #if 0

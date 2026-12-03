@@ -16,6 +16,11 @@ import array
 import numpy as np
 import zlib
 
+try:
+    import _bl_io_accel
+except ImportError:
+    _bl_io_accel = None
+
 _IS_BIG_ENDIAN = (__import__("sys").byteorder != 'little')
 _HEAD_MAGIC = b'Kaydara FBX Binary\x20\x20\x00\x1a\x00'
 
@@ -187,6 +192,9 @@ class FBXElem:
         self.props_type.append(data_types.STRING)
         self.props.append(data)
 
+    def add_string_frame(self, name, cls):
+        self.add_string(b"\x00\x01".join((name, cls)))
+
     def add_string_unicode(self, data):
         assert isinstance(data, str)
         data = data.encode('utf8')
@@ -318,6 +326,29 @@ class FBXElem:
         elif (not self.props and not is_last) or self.id in _ELEMS_ID_ALWAYS_BLOCK_SENTINEL:
             append(sentinel)
 
+_PythonFBXElem = FBXElem
+if _bl_io_accel is not None:
+    FBXElem = getattr(_bl_io_accel, "FBXElem", FBXElem)
+
+@contextmanager
+def enable_multithreading_cm():
+    if FBXElem is _PythonFBXElem:
+        with _PythonFBXElem.enable_multithreading_cm():
+            yield
+        return
+
+    def compress(result, data, length):
+        data = zlib.compress(data, 1)
+        result[0] = pack('<3I', length, 1, len(data)) + data
+
+    with MultiThreadedTaskConsumer.new_cpu_bound_cm(compress) as schedule:
+        previous = _bl_io_accel.fbx_set_compressor(schedule)
+        try:
+            yield
+        finally:
+            _bl_io_accel.fbx_set_compressor(previous)
+
+
 def _write_timedate_hack(elem_root):
     # perform 2 changes
     # - set the FileID
@@ -366,16 +397,25 @@ def write(fn, elem_root, version):
         # ideally we would _not_ modify this data.
         _write_timedate_hack(elem_root)
 
-        meta = Struct('<3I' if version < 7500 else '<3Q')
-        sentinel = bytes(meta.size + 1)
-        elem_root._write_buffer_children(buffer, write, meta, sentinel, False)
+        body_size = 0
+        if _bl_io_accel is None:
+            meta = Struct('<3I' if version < 7500 else '<3Q')
+            sentinel = bytes(meta.size + 1)
+            elem_root._write_buffer_children(buffer, write, meta, sentinel, False)
+        else:
+            body = _bl_io_accel.fbx_serialize_body(elem_root, version, len(buffer))
+            f.write(buffer)
+            f.write(body)
+            body_size = len(buffer) + len(body)
+            del body
+            buffer.clear()
 
         write(_FOOT_ID)
         write(b'\x00' * 4)
 
         # padding for alignment (values between 1 & 16 observed)
         # if already aligned to 16, add a full 16 bytes padding.
-        ofs = len(buffer)
+        ofs = body_size + len(buffer)
         pad = ((ofs + 15) & ~15) - ofs
         if pad == 0:
             pad = 16

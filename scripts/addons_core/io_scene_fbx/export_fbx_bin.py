@@ -9,6 +9,11 @@ import numpy as np
 import os
 import time
 
+try:
+    import _bl_io_accel
+except ImportError:
+    _bl_io_accel = None
+
 from itertools import zip_longest
 from functools import cache
 
@@ -559,7 +564,7 @@ def fbx_data_empty_elements(root, empty, scene_data):
     empty_key = scene_data.data_empties[empty]
 
     null = elem_data_single_int64(root, b"NodeAttribute", get_fbx_uuid_from_key(empty_key))
-    null.add_string(fbx_name_class(empty.name.encode(), b"NodeAttribute"))
+    null.add_string_frame(empty.name.encode(), b"NodeAttribute")
     bdata = empty.bdata
     if bdata.type == 'EMPTY':
         val = bdata.get('fbx_type', None)
@@ -597,7 +602,7 @@ def fbx_data_light_elements(root, lamp, scene_data):
         # `shadow_color = lamp.shadow_color`: now removed.
 
     light = elem_data_single_int64(root, b"NodeAttribute", get_fbx_uuid_from_key(light_key))
-    light.add_string(fbx_name_class(lamp.name.encode(), b"NodeAttribute"))
+    light.add_string_frame(lamp.name.encode(), b"NodeAttribute")
     light.add_string(b"Light")
 
     elem_data_single_int32(light, b"GeometryVersion", FBX_GEOMETRY_VERSION)  # Sic...
@@ -661,7 +666,7 @@ def fbx_data_camera_elements(root, cam_obj, scene_data):
     offsety = filmaspect * filmheight * cam_data.shift_y
 
     cam = elem_data_single_int64(root, b"NodeAttribute", get_fbx_uuid_from_key(cam_key))
-    cam.add_string(fbx_name_class(cam_data.name.encode(), b"NodeAttribute"))
+    cam.add_string_frame(cam_data.name.encode(), b"NodeAttribute")
     cam.add_string(b"Camera")
 
     tmpl = elem_props_template_init(scene_data.templates, b"Camera")
@@ -733,7 +738,7 @@ def fbx_data_bindpose_element(root, me_obj, me, scene_data, arm_obj=None, mat_wo
     # All matrices are expected in global (world) space.
     bindpose_key = get_blender_bindpose_key(arm_obj.bdata, me)
     fbx_pose = elem_data_single_int64(root, b"Pose", get_fbx_uuid_from_key(bindpose_key))
-    fbx_pose.add_string(fbx_name_class(me.name.encode(), b"Pose"))
+    fbx_pose.add_string_frame(me.name.encode(), b"Pose")
     fbx_pose.add_string(b"BindPose")
 
     elem_data_single_string(fbx_pose, b"Type", b"BindPose")
@@ -796,7 +801,7 @@ def fbx_data_mesh_shapes_elements(root, me_obj, me, scene_data, fbx_me_tmpl, fbx
         channels.append((channel_key, shape, shape_verts_weights))
 
         geom = elem_data_single_int64(root, b"Geometry", get_fbx_uuid_from_key(geom_key))
-        geom.add_string(fbx_name_class(shape.name.encode(), b"Geometry"))
+        geom.add_string_frame(shape.name.encode(), b"Geometry")
         geom.add_string(b"Shape")
 
         tmpl = elem_props_template_init(scene_data.templates, b"Geometry")
@@ -825,14 +830,14 @@ def fbx_data_mesh_shapes_elements(root, me_obj, me, scene_data, fbx_me_tmpl, fbx
 
     # ...and now, the deformers stuff.
     fbx_shape = elem_data_single_int64(root, b"Deformer", get_fbx_uuid_from_key(shape_key))
-    fbx_shape.add_string(fbx_name_class(me.name.encode(), b"Deformer"))
+    fbx_shape.add_string_frame(me.name.encode(), b"Deformer")
     fbx_shape.add_string(b"BlendShape")
 
     elem_data_single_int32(fbx_shape, b"Version", FBX_DEFORMER_SHAPE_VERSION)
 
     for channel_key, shape, shape_verts_weights in channels:
         fbx_channel = elem_data_single_int64(root, b"Deformer", get_fbx_uuid_from_key(channel_key))
-        fbx_channel.add_string(fbx_name_class(shape.name.encode(), b"SubDeformer"))
+        fbx_channel.add_string_frame(shape.name.encode(), b"SubDeformer")
         fbx_channel.add_string(b"BlendShapeChannel")
 
         elem_data_single_int32(fbx_channel, b"Version", FBX_DEFORMER_SHAPECHANNEL_VERSION)
@@ -877,7 +882,7 @@ def fbx_data_mesh_elements(root, me_obj, scene_data, done_meshes):
         geom_mat_no.normalize()
 
     geom = elem_data_single_int64(root, b"Geometry", get_fbx_uuid_from_key(me_key))
-    geom.add_string(fbx_name_class(me.name.encode(), b"Geometry"))
+    geom.add_string_frame(me.name.encode(), b"Geometry")
     geom.add_string(b"Mesh")
 
     tmpl = elem_props_template_init(scene_data.templates, b"Geometry")
@@ -998,29 +1003,37 @@ def fbx_data_mesh_elements(root, me_obj, scene_data, done_meshes):
 
     pvi_fbx_dtype = np.int32
     if t_ls.size and t_lvi.size:
-        # Get unsorted edge keys by indexing the edge->vertex-indices array by the loop->edge-index array.
-        t_pvi_edge_keys = t_ev_pair_view[t_lei]
+        if _bl_io_accel is None:
+            # Get unsorted edge keys by indexing the edge->vertex-indices array by the loop->edge-index array.
+            t_pvi_edge_keys = t_ev_pair_view[t_lei]
 
-        # Sort each [edge_start_n, edge_end_n] pair to get edge keys.
-        # Heap-sort seems to be the fastest for this specific use case.
-        t_pvi_edge_keys.sort(axis=1, kind='heapsort')
+            # Sort each [edge_start_n, edge_end_n] pair to get edge keys.
+            # Heap-sort seems to be the fastest for this specific use case.
+            t_pvi_edge_keys.sort(axis=1, kind='heapsort')
 
-        # Note that finding unique edge keys means that if there are multiple edges that share the same vertices (which
-        # shouldn't normally happen), only the first edge found in loops will be exported along with its per-edge data.
-        # To export separate edges that share the same vertices, fast_first_axis_unique can be replaced with np.unique
-        # with t_lei as the first argument, finding unique edges rather than unique edge keys.
-        #
-        # Since we want the unique values in their original order, the only part we care about is the indices of the
-        # first occurrence of the unique elements in t_pvi_edge_keys, so we can use our fast uniqueness helper function.
-        t_eli = fast_first_axis_unique(t_pvi_edge_keys, return_unique=False, return_index=True)
+            # Note that finding unique edge keys means that if there are multiple edges that share the same vertices (which
+            # shouldn't normally happen), only the first edge found in loops will be exported along with its per-edge data.
+            # To export separate edges that share the same vertices, fast_first_axis_unique can be replaced with np.unique
+            # with t_lei as the first argument, finding unique edges rather than unique edge keys.
+            #
+            # Since we want the unique values in their original order, the only part we care about is the indices of the
+            # first occurrence of the unique elements in t_pvi_edge_keys, so we can use our fast uniqueness helper function.
+            t_eli = fast_first_axis_unique(t_pvi_edge_keys, return_unique=False, return_index=True)
 
-        # To get the indices of the elements in t_pvi_edge_keys that produce unique values, but in the original order of
-        # t_pvi_edge_keys, t_eli must be sorted.
-        # Due to loops and their edge keys tending to have a partial ordering within meshes, sorting with kind='stable'
-        # with radix sort tends to be faster than the default of `kind='quicksort'` with `introsort`.
-        t_eli.sort(kind='stable')
+            # To get the indices of the elements in t_pvi_edge_keys that produce unique values, but in the original order of
+            # t_pvi_edge_keys, t_eli must be sorted.
+            # Due to loops and their edge keys tending to have a partial ordering within meshes, sorting with kind='stable'
+            # with radix sort tends to be faster than the default of `kind='quicksort'` with `introsort`.
+            t_eli.sort(kind='stable')
 
-        # Edge index of each element in unique t_pvi_edge_keys, used to map per-edge data such as sharp and creases.
+            del t_pvi_edge_keys
+        else:
+            t_eli = np.frombuffer(
+                _bl_io_accel.fbx_unique_edge_indices(t_ev_pair_view, t_lei.astype(np.int32, copy=False)),
+                dtype=eli_fbx_dtype,
+            )
+
+        # Edge index of each unique vertex pair, used to map per-edge data such as sharp and creases.
         t_pvi_edge_indices = t_lei[t_eli]
 
         # We have to ^-1 last index of each loop.
@@ -1031,7 +1044,6 @@ def fbx_data_mesh_elements(root, me_obj, scene_data, done_meshes):
         t_pvi[t_ls[1:] - 1] ^= -1
         # The index of the end of the last loop will be the very last index.
         t_pvi[-1] ^= -1
-        del t_pvi_edge_keys
     else:
         # Should be empty, but make sure it's the correct type.
         t_pvi = np.empty(0, dtype=pvi_fbx_dtype)
@@ -1594,7 +1606,7 @@ def fbx_data_material_elements(root, ma, scene_data):
     ma_type = b"Phong"
 
     fbx_ma = elem_data_single_int64(root, b"Material", get_fbx_uuid_from_key(ma_key))
-    fbx_ma.add_string(fbx_name_class(ma.name.encode(), b"Material"))
+    fbx_ma.add_string_frame(ma.name.encode(), b"Material")
     fbx_ma.add_string(b"")
 
     elem_data_single_int32(fbx_ma, b"Version", FBX_MATERIAL_VERSION)
@@ -1694,7 +1706,7 @@ def fbx_data_texture_file_elements(root, blender_tex_key, scene_data):
     fname_abs, fname_rel = _gen_vid_path(img, scene_data)
 
     fbx_tex = elem_data_single_int64(root, b"Texture", get_fbx_uuid_from_key(tex_key))
-    fbx_tex.add_string(fbx_name_class(sock_name.encode(), b"Texture"))
+    fbx_tex.add_string_frame(sock_name.encode(), b"Texture")
     fbx_tex.add_string(b"")
 
     elem_data_single_string(fbx_tex, b"Type", b"TextureVideoClip")
@@ -1764,7 +1776,7 @@ def fbx_data_video_elements(root, vid, scene_data):
     fname_abs, fname_rel = _gen_vid_path(vid, scene_data)
 
     fbx_vid = elem_data_single_int64(root, b"Video", get_fbx_uuid_from_key(vid_key))
-    fbx_vid.add_string(fbx_name_class(vid.name.encode(), b"Video"))
+    fbx_vid.add_string_frame(vid.name.encode(), b"Video")
     fbx_vid.add_string(b"Clip")
 
     elem_data_single_string(fbx_vid, b"Type", b"Clip")
@@ -1828,7 +1840,7 @@ def fbx_data_armature_elements(root, arm_obj, scene_data):
         bo = bo_obj.bdata
         bo_data_key = scene_data.data_bones[bo_obj]
         fbx_bo = elem_data_single_int64(root, b"NodeAttribute", get_fbx_uuid_from_key(bo_data_key))
-        fbx_bo.add_string(fbx_name_class(bo.name.encode(), b"NodeAttribute"))
+        fbx_bo.add_string_frame(bo.name.encode(), b"NodeAttribute")
         fbx_bo.add_string(b"LimbNode")
         elem_data_single_string(fbx_bo, b"TypeFlags", b"Skeleton")
 
@@ -1859,7 +1871,7 @@ def fbx_data_armature_elements(root, arm_obj, scene_data):
 
             # Deformer.
             fbx_skin = elem_data_single_int64(root, b"Deformer", get_fbx_uuid_from_key(skin_key))
-            fbx_skin.add_string(fbx_name_class(arm_obj.name.encode(), b"Deformer"))
+            fbx_skin.add_string_frame(arm_obj.name.encode(), b"Deformer")
             fbx_skin.add_string(b"Skin")
 
             elem_data_single_int32(fbx_skin, b"Version", FBX_DEFORMER_SKIN_VERSION)
@@ -1886,7 +1898,7 @@ def fbx_data_armature_elements(root, arm_obj, scene_data):
 
                 # Create the cluster.
                 fbx_clstr = elem_data_single_int64(root, b"Deformer", get_fbx_uuid_from_key(clstr_key))
-                fbx_clstr.add_string(fbx_name_class(bo.name.encode(), b"SubDeformer"))
+                fbx_clstr.add_string_frame(bo.name.encode(), b"SubDeformer")
                 fbx_clstr.add_string(b"Cluster")
 
                 elem_data_single_int32(fbx_clstr, b"Version", FBX_DEFORMER_CLUSTER_VERSION)
@@ -1914,7 +1926,7 @@ def fbx_data_leaf_bone_elements(root, scene_data):
     for (node_name, _par_uuid, node_uuid, attr_uuid, matrix, hide, size) in scene_data.data_leaf_bones:
         # Bone 'data'...
         fbx_bo = elem_data_single_int64(root, b"NodeAttribute", attr_uuid)
-        fbx_bo.add_string(fbx_name_class(node_name.encode(), b"NodeAttribute"))
+        fbx_bo.add_string_frame(node_name.encode(), b"NodeAttribute")
         fbx_bo.add_string(b"LimbNode")
         elem_data_single_string(fbx_bo, b"TypeFlags", b"Skeleton")
 
@@ -1925,7 +1937,7 @@ def fbx_data_leaf_bone_elements(root, scene_data):
 
         # And bone object.
         model = elem_data_single_int64(root, b"Model", node_uuid)
-        model.add_string(fbx_name_class(node_name.encode(), b"Model"))
+        model.add_string_frame(node_name.encode(), b"Model")
         model.add_string(b"LimbNode")
 
         elem_data_single_int32(model, b"Version", FBX_MODELS_VERSION)
@@ -1967,23 +1979,24 @@ def fbx_data_object_elements(root, ob_obj, scene_data):
     Note this "Model" can also be bone or dupli!
     """
     obj_type = b"Null"  # default, sort of empty...
+    blender_type = ob_obj.type
     if ob_obj.is_bone:
         obj_type = b"LimbNode"
-    elif (ob_obj.type == 'ARMATURE'):
+    elif blender_type == 'ARMATURE':
         if scene_data.settings.armature_nodetype == 'ROOT':
             obj_type = b"Root"
         elif scene_data.settings.armature_nodetype == 'LIMBNODE':
             obj_type = b"LimbNode"
         else:  # Default, preferred option...
             obj_type = b"Null"
-    elif (ob_obj.type in BLENDER_OBJECT_TYPES_MESHLIKE):
+    elif blender_type in BLENDER_OBJECT_TYPES_MESHLIKE:
         obj_type = b"Mesh"
-    elif (ob_obj.type == 'LIGHT'):
+    elif blender_type == 'LIGHT':
         obj_type = b"Light"
-    elif (ob_obj.type == 'CAMERA'):
+    elif blender_type == 'CAMERA':
         obj_type = b"Camera"
     model = elem_data_single_int64(root, b"Model", ob_obj.fbx_uuid)
-    model.add_string(fbx_name_class(ob_obj.name.encode(), b"Model"))
+    model.add_string_frame(ob_obj.name.encode(), b"Model")
     model.add_string(obj_type)
 
     elem_data_single_int32(model, b"Version", FBX_MODELS_VERSION)
@@ -2054,7 +2067,7 @@ def fbx_data_animation_elements(root, scene_data):
     # Animation stacks.
     for astack_key, alayers, alayer_key, name, f_start, f_end in animations:
         astack = elem_data_single_int64(root, b"AnimationStack", get_fbx_uuid_from_key(astack_key))
-        astack.add_string(fbx_name_class(name, b"AnimStack"))
+        astack.add_string_frame(name, b"AnimStack")
         astack.add_string(b"")
 
         astack_tmpl = elem_props_template_init(scene_data.templates, b"AnimationStack")
@@ -2071,19 +2084,19 @@ def fbx_data_animation_elements(root, scene_data):
 
         # For now, only one layer for all animations.
         alayer = elem_data_single_int64(root, b"AnimationLayer", get_fbx_uuid_from_key(alayer_key))
-        alayer.add_string(fbx_name_class(name, b"AnimLayer"))
+        alayer.add_string_frame(name, b"AnimLayer")
         alayer.add_string(b"")
 
         for ob_obj, (alayer_key, acurvenodes) in alayers.items():
             # Animation layer.
             # alayer = elem_data_single_int64(root, b"AnimationLayer", get_fbx_uuid_from_key(alayer_key))
-            # alayer.add_string(fbx_name_class(ob_obj.name.encode(), b"AnimLayer"))
+            # alayer.add_string_frame(ob_obj.name.encode(), b"AnimLayer")
             # alayer.add_string(b"")
 
             for fbx_prop, (acurvenode_key, acurves, acurvenode_name) in acurvenodes.items():
                 # Animation curve node.
                 acurvenode = elem_data_single_int64(root, b"AnimationCurveNode", get_fbx_uuid_from_key(acurvenode_key))
-                acurvenode.add_string(fbx_name_class(acurvenode_name.encode(), b"AnimCurveNode"))
+                acurvenode.add_string_frame(acurvenode_name.encode(), b"AnimCurveNode")
                 acurvenode.add_string(b"")
 
                 acn_tmpl = elem_props_template_init(scene_data.templates, b"AnimationCurveNode")
@@ -2097,7 +2110,7 @@ def fbx_data_animation_elements(root, scene_data):
                     nbr_keys = len(keys)
                     if nbr_keys:
                         acurve = elem_data_single_int64(root, b"AnimationCurve", get_fbx_uuid_from_key(acurve_key))
-                        acurve.add_string(fbx_name_class(b"", b"AnimCurve"))
+                        acurve.add_string_frame(b"", b"AnimCurve")
                         acurve.add_string(b"")
 
                         # key attributes...
@@ -2924,7 +2937,9 @@ def fbx_data_from_scene(scene, depsgraph, settings, dupli_index):
             # Note theoretically, FBX supports any kind of materials, even GLSL shaders etc.
             # However, I doubt anything else than Lambert/Phong is really portable!
             # Note we want to keep a 'dummy' empty material even when we can't really support it, see T41396.
-            ma_data = data_materials.setdefault(ma, (get_blenderID_key(ma), []))
+            ma_data = data_materials.get(ma)
+            if ma_data is None:
+                ma_data = data_materials[ma] = (get_blenderID_key(ma), [])
             ma_data[1].append(ob_obj)
 
     perfmon.step("FBX export prepare: Wrapping Textures...")
@@ -2947,7 +2962,9 @@ def fbx_data_from_scene(scene, depsgraph, settings, dupli_index):
             data_textures[blender_tex_key] = (get_blender_nodetexture_key(*blender_tex_key), fbx_name)
 
             img = tex.image
-            vid_data = data_videos.setdefault(img, (get_blenderID_key(img), []))
+            vid_data = data_videos.get(img)
+            if vid_data is None:
+                vid_data = data_videos[img] = (get_blenderID_key(img), [])
             vid_data[1].append(blender_tex_key)
 
     perfmon.step("FBX export prepare: Wrapping Animations...")
@@ -3612,7 +3629,7 @@ def save_single(operator, scene, depsgraph, filepath="",
         scene_data = fbx_data_from_scene(scene, depsgraph, settings, dupli_index)
         try:
             # Wait for all array compression threads before cleaning up the scene.
-            with encode_bin.FBXElem.enable_multithreading_cm():
+            with encode_bin.enable_multithreading_cm():
                 root = elem_empty(None, b"")  # The root element itself is not saved.
                 fbx_header_elements(root, scene_data)
                 fbx_documents_elements(root, scene_data)
