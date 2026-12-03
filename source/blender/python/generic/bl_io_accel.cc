@@ -46,6 +46,7 @@ struct ModuleState {
   PyObject *elems;
   PyObject *extras;
   PyObject *items;
+  PyObject *dict_attr;
 };
 
 /* Scalars and array headers are stored inline in their on-disk byte order. */
@@ -1322,6 +1323,144 @@ PyObject *gltf_fix_json(PyObject *module, PyObject *args)
   return fixer.fix(object);
 }
 
+bool gltf_traverse_primitive(PyObject *value)
+{
+  return value == Py_None || PyBool_Check(value) || PyLong_CheckExact(value) ||
+         PyFloat_CheckExact(value) || PyUnicode_CheckExact(value);
+}
+
+struct GltfTraversal {
+  const ModuleState &state;
+  PyObject *properties;
+  PyObject *root_properties;
+  PyObject *animation_target;
+  PyObject *finish_property;
+  PyObject *reference;
+  PyObject *fallback;
+
+  bool visit_schema_members(PyObject *dict)
+  {
+    const PyRef keys(PyDict_Keys(dict));
+    if (!keys || PyList_Sort(keys.get()) < 0) {
+      return false;
+    }
+    for (Py_ssize_t i = 0; i < PyList_GET_SIZE(keys.get()); i++) {
+      const PyRef key(Py_NewRef(PyList_GET_ITEM(keys.get(), i)));
+      PyObject *borrowed = PyDict_GetItemWithError(dict, key.get());
+      if (!borrowed) {
+        if (!PyErr_Occurred()) {
+          PyErr_SetObject(PyExc_KeyError, key.get());
+        }
+        return false;
+      }
+      if (!gltf_traverse_primitive(borrowed)) {
+        const PyRef child(Py_NewRef(borrowed));
+        const PyRef value(visit(child.get()));
+        if (!value || PyDict_SetItem(dict, key.get(), value.get()) < 0) {
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+
+  PyObject *visit(PyObject *node)
+  {
+    if (gltf_traverse_primitive(node)) {
+      return Py_NewRef(node);
+    }
+    const RecursionGuard recursion;
+    if (!recursion.entered) {
+      return nullptr;
+    }
+    if (PyList_CheckExact(node)) {
+      for (Py_ssize_t i = 0; i < PyList_GET_SIZE(node); i++) {
+        PyObject *borrowed = PyList_GET_ITEM(node, i);
+        if (!gltf_traverse_primitive(borrowed)) {
+          const PyRef child(Py_NewRef(borrowed));
+          PyRef value(visit(child.get()));
+          if (!value || PyList_SetItem(node, i, value.release()) < 0) {
+            return nullptr;
+          }
+        }
+      }
+      return Py_NewRef(node);
+    }
+    if (PyDict_CheckExact(node)) {
+      const PyRef items(PyObject_CallMethodNoArgs(node, state.items));
+      const PyRef iterator(items ? PyObject_GetIter(items.get()) : nullptr);
+      if (!iterator) {
+        return nullptr;
+      }
+      while (const PyRef item{PyIter_Next(iterator.get())}) {
+        PyObject *borrowed = PyTuple_GET_ITEM(item.get(), 1);
+        if (!gltf_traverse_primitive(borrowed)) {
+          const PyRef key(Py_NewRef(PyTuple_GET_ITEM(item.get(), 0)));
+          const PyRef child(Py_NewRef(borrowed));
+          const PyRef value(visit(child.get()));
+          if (!value || PyDict_SetItem(node, key.get(), value.get()) < 0) {
+            return nullptr;
+          }
+        }
+      }
+      return PyErr_Occurred() ? nullptr : Py_NewRef(node);
+    }
+
+    PyObject *type = reinterpret_cast<PyObject *>(Py_TYPE(node));
+    const int is_root_property = PyDict_Contains(root_properties, type);
+    const int is_property = is_root_property == 0 ? PySet_Contains(properties, type) :
+                                                    is_root_property;
+    if (is_property < 0) {
+      return nullptr;
+    }
+    if (!is_property) {
+      // Python handles binary buffers, images, extensions, and container subclasses.
+      return PyObject_CallOneArg(fallback, node);
+    }
+
+    const PyRef members(PyObject_GetAttr(node, state.dict_attr));
+    if (!members) {
+      return nullptr;
+    }
+    if (!PyDict_CheckExact(members.get())) {
+      return PyObject_CallOneArg(fallback, node);
+    }
+    // Schema fields are sorted because visiting them assigns buffer and root indices.
+    if (!visit_schema_members(members.get())) {
+      return nullptr;
+    }
+    type = reinterpret_cast<PyObject *>(Py_TYPE(node));
+    PyRef result(type == animation_target ? PyObject_CallOneArg(finish_property, node) :
+                                            Py_NewRef(node));
+    if (result && is_root_property) {
+      return PyObject_CallOneArg(reference, result.get());
+    }
+    return result.release();
+  }
+};
+
+PyObject *gltf_traverse(PyObject *module, PyObject *args)
+{
+  PyObject *node;
+  GltfTraversal traversal{*static_cast<ModuleState *>(PyModule_GetState(module))};
+  if (!PyArg_ParseTuple(args,
+                        "O!O!OOOOO:gltf_traverse",
+                        &PySet_Type,
+                        &traversal.properties,
+                        &PyDict_Type,
+                        &traversal.root_properties,
+                        &traversal.animation_target,
+                        &traversal.finish_property,
+                        &traversal.reference,
+                        &traversal.fallback,
+                        &node))
+  {
+    return nullptr;
+  }
+  return traversal.visit(node);
+}
+
+
 int module_traverse(PyObject *module, visitproc visit, void *arg)
 {
   const auto &state = *static_cast<ModuleState *>(PyModule_GetState(module));
@@ -1331,6 +1470,7 @@ int module_traverse(PyObject *module, visitproc visit, void *arg)
   Py_VISIT(state.elems);
   Py_VISIT(state.extras);
   Py_VISIT(state.items);
+  Py_VISIT(state.dict_attr);
   return 0;
 }
 
@@ -1343,6 +1483,7 @@ int module_clear(PyObject *module)
   Py_CLEAR(state.elems);
   Py_CLEAR(state.extras);
   Py_CLEAR(state.items);
+  Py_CLEAR(state.dict_attr);
   return 0;
 }
 
@@ -1429,6 +1570,7 @@ PyMethodDef methods[] = {
      fbx_unique_edge_indices,
      METH_VARARGS,
      "Return first corner indices for unique edges as native-endian int32 bytes."},
+    {"gltf_traverse", gltf_traverse, METH_VARARGS, "Flatten a glTF export graph."},
     {"gltf_fix_json", gltf_fix_json, METH_VARARGS, "Normalize glTF JSON values for export."},
     {nullptr, nullptr, 0, nullptr},
 };
@@ -1460,8 +1602,9 @@ PyMODINIT_FUNC PyInit__bl_io_accel()
   state.elems = PyUnicode_InternFromString("elems");
   state.extras = PyUnicode_InternFromString("extras");
   state.items = PyUnicode_InternFromString("items");
+  state.dict_attr = PyUnicode_InternFromString("__dict__");
   if (!state.id || !state.props || !state.props_type || !state.elems || !state.extras ||
-      !state.items)
+      !state.items || !state.dict_attr)
   {
     return nullptr;
   }

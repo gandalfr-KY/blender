@@ -474,28 +474,20 @@ def __gather_name(blender_object, export_settings):
 
 def __gather_trans_rot_scale(vnode, export_settings):
     if vnode.parent_uuid is None:
-        # No parent, so matrix is world matrix, except if we export a collection
+        trans, rot, sca = vnode.matrix_world.decompose()
         if export_settings['gltf_collection'] and export_settings['gltf_at_collection_center']:
-            # If collection, we need to take into account the collection offset
-            trans, rot, sca = vnode.matrix_world.decompose()
             trans -= export_settings['gltf_collection_center']
-        else:
-            # No parent, so matrix is world matrix
-            trans, rot, sca = vnode.matrix_world.decompose()
     else:
-        # calculate local matrix
-        if export_settings['vtree'].nodes[vnode.parent_uuid].skin is None:
-            trans, rot, sca = (
-                export_settings['vtree'].nodes[vnode.parent_uuid].matrix_world.inverted_safe() @ vnode.matrix_world).decompose()
+        nodes = export_settings['vtree'].nodes
+        parent = nodes[vnode.parent_uuid]
+        if parent.skin is None:
+            trans, rot, sca = (parent.matrix_world.inverted_safe() @ vnode.matrix_world).decompose()
+        elif parent.parent_uuid is not None and nodes[parent.parent_uuid].blender_type == VExportNode.ARMATURE:
+            # Skinned parents use the armature transform instead of their own TRS.
+            armature = nodes[parent.armature]
+            trans, rot, sca = (armature.matrix_world.inverted_safe() @ vnode.matrix_world).decompose()
         else:
-            # But ... if parent has skin, the parent TRS are not taken into account, so don't get local from parent, but from armature
-            # It also depens if skined data is parented to armature or not
-            if export_settings['vtree'].nodes[vnode.parent_uuid].parent_uuid is not None and export_settings['vtree'].nodes[
-                    export_settings['vtree'].nodes[vnode.parent_uuid].parent_uuid].blender_type == VExportNode.ARMATURE:
-                trans, rot, sca = (export_settings['vtree'].nodes[export_settings['vtree'].nodes[vnode.parent_uuid].armature].matrix_world.inverted_safe(
-                ) @ vnode.matrix_world).decompose()
-            else:
-                trans, rot, sca = vnode.matrix_world.decompose()
+            trans, rot, sca = vnode.matrix_world.decompose()
 
     # make sure the rotation is normalized
     rot.normalize()
@@ -504,9 +496,11 @@ def __gather_trans_rot_scale(vnode, export_settings):
     rot = __convert_swizzle_rotation(rot, export_settings)
     sca = __convert_swizzle_scale(sca, export_settings)
 
-    if vnode.blender_object and vnode.blender_type != VExportNode.COLLECTION and vnode.blender_object.instance_type == 'COLLECTION' and vnode.blender_object.instance_collection:
+    blender_object = vnode.blender_object
+    if (blender_object and vnode.blender_type != VExportNode.COLLECTION
+            and blender_object.instance_type == 'COLLECTION' and blender_object.instance_collection):
         offset = -__convert_swizzle_location(
-            vnode.blender_object.instance_collection.instance_offset, export_settings)
+            blender_object.instance_collection.instance_offset, export_settings)
 
         s = Matrix.Diagonal(sca).to_4x4()
         r = rot.to_matrix().to_4x4()

@@ -989,18 +989,18 @@ class Node:
         assert isinstance(obj, dict)
         get = obj.get
         return Node(
-            _from_optional(from_int, get("camera")),
-            _from_optional(_from_int_list, get("children")),
-            _from_optional(_from_node_extensions, get("extensions")),
+            _from_optional(from_int, value) if (value := get("camera")) is not None else None,
+            _from_optional(_from_int_list, value) if (value := get("children")) is not None else None,
+            _from_optional(_from_node_extensions, value) if (value := get("extensions")) is not None else None,
             from_extra(get("extras")),
-            _from_optional(_from_float_list, get("matrix")),
-            _from_optional(from_int, get("mesh")),
-            _from_optional(from_str, get("name")),
-            _from_optional(_from_float_list, get("rotation")),
-            _from_optional(_from_float_list, get("scale")),
-            _from_optional(from_int, get("skin")),
-            _from_optional(_from_float_list, get("translation")),
-            _from_optional(_from_float_list, get("weights")),
+            _from_optional(_from_float_list, value) if (value := get("matrix")) is not None else None,
+            _from_optional(from_int, value) if (value := get("mesh")) is not None else None,
+            _from_optional(from_str, value) if (value := get("name")) is not None else None,
+            _from_optional(_from_float_list, value) if (value := get("rotation")) is not None else None,
+            _from_optional(_from_float_list, value) if (value := get("scale")) is not None else None,
+            _from_optional(from_int, value) if (value := get("skin")) is not None else None,
+            _from_optional(_from_float_list, value) if (value := get("translation")) is not None else None,
+            _from_optional(_from_float_list, value) if (value := get("weights")) is not None else None,
         )
 
     def to_dict(self):

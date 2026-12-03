@@ -169,12 +169,12 @@ def do_primitives_pointcloud(gltf, mesh_idx, pointcloud):
 
         blender_attribute = pointcloud.attributes.new(attr, blender_attribute_data_type, 'POINT')
         if DataType.num_elements(attribute_type[attr]) == 1:
-            blender_attribute.data.foreach_set('value', attributes[attr].flatten())
+            blender_attribute.data.foreach_set('value', attributes[attr].ravel())
         elif DataType.num_elements(gltf.data.accessors[prim.attributes[attr]].type) > 1:
             if blender_attribute_data_type in ["BYTE_COLOR", "FLOAT_COLOR"]:
-                blender_attribute.data.foreach_set('color', attributes[attr].flatten())
+                blender_attribute.data.foreach_set('color', attributes[attr].ravel())
             else:
-                blender_attribute.data.foreach_set('vector', attributes[attr].flatten())
+                blender_attribute.data.foreach_set('vector', attributes[attr].ravel())
 
 
 def _mesh_options_from_hooks(gltf, pymesh, skin_idx):
@@ -657,12 +657,12 @@ def do_primitives(gltf, mesh_idx, skin_idx, mesh, ob):
 
         blender_attribute = mesh.attributes.new(attr, blender_attribute_data_type, 'POINT')
         if DataType.num_elements(attribute_type[attr]) == 1:
-            blender_attribute.data.foreach_set('value', attribute_data[idx].flatten())
+            blender_attribute.data.foreach_set('value', attribute_data[idx].ravel())
         elif DataType.num_elements(attribute_type[attr]) > 1:
             if blender_attribute_data_type in ["BYTE_COLOR", "FLOAT_COLOR"]:
-                blender_attribute.data.foreach_set('color', attribute_data[idx].flatten())
+                blender_attribute.data.foreach_set('color', attribute_data[idx].ravel())
             else:
-                blender_attribute.data.foreach_set('vector', attribute_data[idx].flatten())
+                blender_attribute.data.foreach_set('vector', attribute_data[idx].ravel())
 
     # ----
     # Normals

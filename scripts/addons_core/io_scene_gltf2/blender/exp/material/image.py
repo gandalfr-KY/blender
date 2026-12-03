@@ -411,7 +411,13 @@ def __get_image_data_mapping(sockets, results, use_tile, export_settings) -> Exp
             else:
                 # copy full image...eventually following sockets might overwrite things
                 if use_tile is None:
-                    composed_image = ExportImage.from_blender_image(result.shader_node.image)
+                    image = result.shader_node.image
+                    # A single full-image mapping can reuse a PNG without loading pixels for the size check below.
+                    if len(sockets) == 1:
+                        png_image = __try_png_shortcut(image, export_settings)
+                        if png_image is not None:
+                            return png_image
+                    composed_image = ExportImage.from_blender_image(image)
                 else:
                     composed_image = ExportImage.from_blender_image_tile(export_settings)
 
@@ -476,11 +482,24 @@ def __is_blender_image_a_webp(image: bpy.types.Image) -> bool:
         return path.endswith('.webp')
 
 
+def __try_png_shortcut(image, export_settings):
+    if export_settings["gltf_image_format"] != "AUTO" or export_settings.get("gltf_add_webp", False):
+        return None
+    if __is_blender_image_a_jpeg(image) or __is_blender_image_a_webp(image):
+        return None
+    return ExportImage.try_from_png(image)
+
+
 def get_gltf_image_from_blender_image(blender_image_name, export_settings):
-    export_image = ExportImage.from_blender_image(bpy.data.images[blender_image_name])
+    image = bpy.data.images[blender_image_name]
+    export_image = __try_png_shortcut(image, export_settings)
+    if export_image is None:
+        export_image = ExportImage.from_blender_image(image)
+        mime_type = __get_mime_type_of_image(blender_image_name, export_settings)
+    else:
+        mime_type = "image/png"
 
     name = __gather_name(export_image, None, export_settings)
-    mime_type = __get_mime_type_of_image(blender_image_name, export_settings)
 
     image_data, _ = __gather_uri(export_image, mime_type, name, export_settings)
     buffer_view, _ = __gather_buffer_view(export_image, mime_type, name, export_settings)

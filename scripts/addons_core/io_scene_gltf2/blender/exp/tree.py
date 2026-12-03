@@ -202,23 +202,24 @@ class VExportTree:
             node.data = data
             node.original_object = original_object
 
-        # add to parent if needed
-        if parent_uuid is not None:
-            self.add_children(parent_uuid, node.uuid)
-
-            # 2 cases where we will need to store the fact that children are in collection or a real children
-            #       1. GN instance
-            #       2. Old Dupli vertices feature
-            # For any other case, children are real children
-            if (self.nodes[parent_uuid].blender_type == VExportNode.INST_COLLECTION or original_object is not None) or (self.nodes[parent_uuid].blender_type !=
-                                                                                                                        VExportNode.COLLECTION and self.nodes[parent_uuid].blender_object is not None and self.nodes[parent_uuid].blender_object.is_instancer is True):
-                self.nodes[parent_uuid].children_type[node.uuid] = VExportNode.CHILDREN_IS_IN_COLLECTION if is_children_in_collection is True else VExportNode.CHILDREN_REAL
+        parent = self.nodes[parent_uuid] if parent_uuid is not None else None
+        if parent is not None:
+            parent.add_child(node.uuid)
+            # Collection and generated instances can contain both real and instanced children.
+            parent_object = parent.blender_object
+            if is_children_in_collection is True and (
+                    parent.blender_type == VExportNode.INST_COLLECTION or original_object is not None
+                    or (parent.blender_type != VExportNode.COLLECTION and parent_object is not None
+                        and parent_object.is_instancer is True)):
+                parent.children_type[node.uuid] = VExportNode.CHILDREN_IS_IN_COLLECTION
             else:
-                # We are in a regular case where children are real children
-                self.nodes[parent_uuid].children_type[node.uuid] = VExportNode.CHILDREN_REAL
+                parent.children_type[node.uuid] = VExportNode.CHILDREN_REAL
         else:
             self.roots.append(node.uuid)
 
+        object_type = None
+        if blender_object is not None and blender_bone is None and is_collection is not True:
+            object_type = blender_object.type
         # Set blender type
         if blender_object is None:  # GN instance
             node.blender_type = VExportNode.INSTANCE
@@ -228,12 +229,12 @@ class VExportTree:
             node.use_deform = blender_bone.id_data.data.bones[blender_bone.name].use_deform
         elif is_collection is True:
             node.blender_type = VExportNode.COLLECTION
-        elif blender_object.type == "ARMATURE":
+        elif object_type == "ARMATURE":
             node.blender_type = VExportNode.ARMATURE
             node.default_hide_viewport = blender_object.hide_viewport
-        elif blender_object.type == "CAMERA":
+        elif object_type == "CAMERA":
             node.blender_type = VExportNode.CAMERA
-        elif blender_object.type == "LIGHT":
+        elif object_type == "LIGHT":
             node.blender_type = VExportNode.LIGHT
         elif blender_object.instance_type == "COLLECTION":
             node.blender_type = VExportNode.INST_COLLECTION
@@ -246,7 +247,7 @@ class VExportTree:
         if node.blender_type == VExportNode.OBJECT:
             modifiers = {m.type: m for m in blender_object.modifiers}
             if "ARMATURE" in modifiers and modifiers["ARMATURE"].object is not None:
-                if parent_uuid is None or not self.nodes[parent_uuid].blender_type == VExportNode.ARMATURE:
+                if parent_uuid is None or not parent.blender_type == VExportNode.ARMATURE:
                     # correct workflow is to parent skinned mesh to armature, but ...
                     # all users don't use correct workflow
                     self.export_settings['log'].warning(
@@ -264,11 +265,11 @@ class VExportTree:
             node.armature = armature_uuid
 
         # for bone/bone parenting, store parent, this will help armature tree management
-        if parent_uuid is not None and self.nodes[parent_uuid].blender_type == VExportNode.BONE and node.blender_type == VExportNode.BONE:
+        if parent_uuid is not None and parent.blender_type == VExportNode.BONE and node.blender_type == VExportNode.BONE:
             node.parent_bone_uuid = parent_uuid
 
         # Objects parented to bone
-        if parent_uuid is not None and self.nodes[parent_uuid].blender_type == VExportNode.BONE and node.blender_type != VExportNode.BONE:
+        if parent_uuid is not None and parent.blender_type == VExportNode.BONE and node.blender_type != VExportNode.BONE:
             node.parent_bone_uuid = parent_uuid
 
         # World Matrix
@@ -286,14 +287,14 @@ class VExportTree:
             if is_collection:
                 node.matrix_world = parent_coll_matrix_world.copy()
             else:
-                node.matrix_world = parent_coll_matrix_world @ blender_object.matrix_world.copy()
+                node.matrix_world = parent_coll_matrix_world @ blender_object.matrix_world
 
             # If object is parented to bone, and Rest pose is used for Armature, we need to keep the world matrix transformed relative relative to rest pose,
             # not the current world matrix (relation to pose)
-            if parent_uuid and self.nodes[parent_uuid].blender_type == VExportNode.BONE and self.export_settings['gltf_rest_position_armature'] is True:
-                _blender_bone = self.nodes[parent_uuid].blender_bone
-                _pose = self.nodes[self.nodes[parent_uuid].armature].matrix_world @ _blender_bone.matrix @ self.axis_basis_change
-                _rest = self.nodes[self.nodes[parent_uuid].armature].matrix_world @ _blender_bone.bone.matrix_local @ self.axis_basis_change
+            if parent_uuid and parent.blender_type == VExportNode.BONE and self.export_settings['gltf_rest_position_armature'] is True:
+                _blender_bone = parent.blender_bone
+                _pose = self.nodes[parent.armature].matrix_world @ _blender_bone.matrix @ self.axis_basis_change
+                _rest = self.nodes[parent.armature].matrix_world @ _blender_bone.bone.matrix_local @ self.axis_basis_change
                 _delta = _pose.inverted_safe() @ node.matrix_world
                 node.original_matrix_world = node.matrix_world.copy()
                 node.matrix_world = _rest @ _delta

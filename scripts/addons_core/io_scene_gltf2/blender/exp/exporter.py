@@ -18,6 +18,12 @@ from .accessors import gather_accessor
 from .material.image import get_gltf_image_from_blender_image
 
 
+try:
+    from _bl_io_accel import gltf_traverse as _gltf_traverse
+except ImportError:
+    _gltf_traverse = None
+
+
 _PRIMITIVE_TYPES = {type(None), bool, int, float, str}
 
 
@@ -573,19 +579,23 @@ class GlTF2Exporter:
 
     def __traverse_property(self, node):
         if self.__fast:
-            members = vars(node)
+            members = node.__dict__
             # Match dir()'s field order, since traversal assigns array indices.
+            traverse = self.__traverse_python
             for name in sorted(members):
                 value = members[name]
                 if type(value) not in _PRIMITIVE_TYPES:
-                    members[name] = self.__traverse(value)
+                    members[name] = traverse(value)
         else:
             for member_name in [a for a in dir(node) if not a.startswith('__') and not callable(getattr(node, a))]:
-                new_value = self.__traverse(getattr(node, member_name))
+                new_value = self.__traverse_python(getattr(node, member_name))
                 setattr(node, member_name, new_value)
 
-        if self.export_settings['gltf_trs_w_animation_pointer'] is True:
-            if type(node) is gltf2_io.AnimationChannelTarget:
+        return self.__finish_property(node)
+
+    def __finish_property(self, node):
+        if type(node) is gltf2_io.AnimationChannelTarget:
+            if self.export_settings['gltf_trs_w_animation_pointer'] is True:
                 if node.path in ["translation", "rotation", "scale", "weights"]:
                     if node.extensions is None:
                         node.extensions = {}
@@ -594,7 +604,6 @@ class GlTF2Exporter:
                     node.path = "pointer"
                     self.__append_unique_and_get_index(self.__gltf.extensions_used, "KHR_animation_pointer")
 
-        if type(node) is gltf2_io.AnimationChannelTarget:
             if node.path not in ["translation", "rotation", "scale", "weights"] and node.path != "pointer":
                 if node.extensions is None:
                     node.extensions = {}
@@ -625,20 +634,31 @@ class GlTF2Exporter:
         The tree is traversed downwards until a primitive is reached. Then any ChildOfRoot property
         is stored in the according list in the glTF and replaced with a index reference in the upper level.
         """
+        if self.__fast and _gltf_traverse is not None:
+            return _gltf_traverse(
+                self.__propertyTypeLookup, self.__childOfRootPropertyTypeLookup,
+                gltf2_io.AnimationChannelTarget, self.__finish_property,
+                self.__to_reference, self.__traverse_python, node)
+        return self.__traverse_python(node)
+
+    def __traverse_python(self, node):
         node_type = type(node)
         if self.__fast and node_type in _PRIMITIVE_TYPES:
             return node
 
         if self.__fast_containers:
+            skip_primitives = self.__fast
             if node_type is list:
-                traverse = self.__traverse
+                traverse = self.__traverse_python
                 for i, value in enumerate(node):
-                    node[i] = traverse(value)
+                    if not skip_primitives or type(value) not in _PRIMITIVE_TYPES:
+                        node[i] = traverse(value)
                 return node
             if node_type is dict:
-                traverse = self.__traverse
+                traverse = self.__traverse_python
                 for key, value in node.items():
-                    node[key] = traverse(value)
+                    if not skip_primitives or type(value) not in _PRIMITIVE_TYPES:
+                        node[key] = traverse(value)
                 return node
 
         # traverse nodes of a child of root property type and add them to the glTF root

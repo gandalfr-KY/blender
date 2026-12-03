@@ -2,6 +2,8 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+import logging
+
 import bpy
 from mathutils import Vector, Matrix
 from ...io.imp.user_extensions import import_user_extensions
@@ -92,7 +94,8 @@ class BlenderNode():
         # Set extras (if came from a glTF node)
         if isinstance(vnode_id, int):
             pynode = gltf.data.nodes[vnode_id]
-            set_extras(obj, pynode.extras)
+            if pynode.extras:
+                set_extras(obj, pynode.extras)
 
         # Set transform
         trans, rot, scale = vnode.trs()
@@ -121,25 +124,17 @@ class BlenderNode():
         if hasattr(obj, 'gltf2_animation_rest'):
             obj.gltf2_animation_rest = Matrix.LocRotScale(obj.location, obj.rotation_quaternion, obj.scale)
 
-        # Add to scene, by linking to the collections
-        if len(vnode.scenes) == 0:
-            # Add to the orphan collection
+        # Add to scene, by linking to the collections.
+        if not vnode.scenes:
             gltf.blender_collections[None].objects.link(obj)
         else:
-            for c in vnode.scenes:
-                if gltf.import_settings['import_scene_as_collection'] is True:
-                    gltf.blender_collections[c].objects.link(obj)
+            as_collection = gltf.import_settings['import_scene_as_collection'] is True
+            for scene_idx in vnode.scenes:
+                if as_collection or (len(gltf.data.scenes or []) != 1 and scene_idx == gltf.data.scene):
+                    collection = gltf.blender_collections[scene_idx]
                 else:
-                    if len(gltf.data.scenes or []) == 1:
-                        # Assign to the scene collection of the scene
-                        gltf.blender_scenes[c].collection.objects.link(obj)
-                    else:
-                        if c == gltf.data.scene:
-                            # Assign to the active collection
-                            gltf.blender_collections[c].objects.link(obj)
-                        else:
-                            # Assign to the scene collection of the scene
-                            gltf.blender_scenes[c].collection.objects.link(obj)
+                    collection = gltf.blender_scenes[scene_idx].collection
+                collection.objects.link(obj)
 
         return obj
 
@@ -312,10 +307,12 @@ class BlenderNode():
                                    ] if is_point_cloud is False else bpy.data.pointclouds[pymesh.blender_name[cache_key]]
         else:
             if not is_point_cloud:
-                gltf.log.info("Blender create Mesh node {}".format(pymesh.name or pynode.mesh))
+                if gltf.log.logger.isEnabledFor(logging.INFO):
+                    gltf.log.info("Blender create Mesh node {}".format(pymesh.name or pynode.mesh))
                 mesh = BlenderMesh.create(gltf, pynode.mesh, pynode.skin)
             else:
-                gltf.log.info("Blender create Point Cloud node {}".format(pymesh.name or pynode.mesh))
+                if gltf.log.logger.isEnabledFor(logging.INFO):
+                    gltf.log.info("Blender create Point Cloud node {}".format(pymesh.name or pynode.mesh))
                 mesh = BlenderMesh.create_pointcloud(gltf, pynode.mesh)
 
             if cache_key is not None:

@@ -3,11 +3,51 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import bpy
+import io
 import os
 from typing import Optional, Tuple
 import numpy as np
 import tempfile
 import enum
+import zlib
+
+
+def _peek_image_channels(stream) -> Optional[int]:
+    end = stream.seek(0, os.SEEK_END)
+    stream.seek(0)
+    data = stream.read(33)
+    if len(data) < 33 or not data.startswith(b'\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR'):
+        return None
+
+    width = int.from_bytes(data[16:20], 'big')
+    height = int.from_bytes(data[20:24], 'big')
+    bit_depth, color_type, compression, filtering, interlace = data[24:29]
+    if not (0 < width < 2**31 and 0 < height < 2**31):
+        return None
+    if bit_depth != 8 or color_type not in (2, 6) or compression or filtering or interlace > 1:
+        return None
+    if zlib.crc32(data[12:29]) != int.from_bytes(data[29:33], 'big'):
+        return None
+
+    has_idat = False
+    while stream.tell() + 12 <= end:
+        header = stream.read(8)
+        if len(header) != 8:
+            return None
+        length = int.from_bytes(header[:4], 'big')
+        chunk_type = header[4:]
+        chunk_end = stream.tell() + length + 4
+        if chunk_end > end or length >= 2**31 or chunk_type == b'IHDR':
+            return None
+        if chunk_type == b'IEND':
+            if has_idat and length == 0 and chunk_end == end and stream.read(4) == b'\xaeB\x60\x82':
+                # Blender expands 8-bit RGB PNGs to RGBA in the ImBuf.
+                return 4
+            return None
+        if chunk_type == b'IDAT' and length:
+            has_idat = True
+        stream.seek(chunk_end)
+    return None
 
 
 class Channel(enum.IntEnum):
@@ -118,8 +158,33 @@ class ExportImage:
     @staticmethod
     def from_blender_image(image: bpy.types.Image):
         export_image = ExportImage()
-        for chan in range(image.channels):
-            export_image.fill_image(image, dst_chan=chan, src_chan=chan)
+        export_image.fills = {chan: FillImage(image, chan) for chan in range(image.channels)}
+        return export_image
+
+    @staticmethod
+    def try_from_png(image: bpy.types.Image):
+        if image.source != 'FILE' or image.use_multiview or image.has_data or image.is_dirty:
+            return None
+
+        # Match the source used by __encode_from_image.
+        packed_file = image.packed_file
+        if packed_file is not None:
+            channels = _peek_image_channels(io.BytesIO(packed_file.data))
+        else:
+            path = bpy.path.abspath(image.filepath_raw, library=image.library)
+            if not os.path.isfile(path):
+                return None
+            try:
+                with open(path, 'rb') as f:
+                    channels = _peek_image_channels(f)
+            except OSError:
+                return None
+
+        if channels is None:
+            return None
+
+        export_image = ExportImage()
+        export_image.fills = {chan: FillImage(image, chan) for chan in range(channels)}
         return export_image
 
     @staticmethod
@@ -224,11 +289,9 @@ class ExportImage:
 
         # Happy path = we can just use an existing Blender image
         if self.__on_happy_path():
-            # Store that this image is fully exported (used to export or not not used images)
-            for fill in self.fills.values():
-                export_settings['exported_images'][fill.image.name] = 1  # Fully used
-                break
-            return self.__encode_happy(export_settings), None
+            image = next(iter(self.fills.values())).image
+            export_settings['exported_images'][image.name] = 1  # Fully used
+            return self.__encode_from_image(image, export_settings), None
 
         if self.__on_happy_path_udim():
             return self.__encode_happy_tile(export_settings), None
@@ -242,9 +305,6 @@ class ExportImage:
         else:
             pixels, width, height, factor = self.numpy_calc(self.stored, export_settings)
             return self.__encode_from_numpy_array(pixels, (width, height), export_settings), factor
-
-    def __encode_happy(self, export_settings) -> bytes:
-        return self.__encode_from_image(self.blender_image(export_settings), export_settings)
 
     def __encode_happy_tile(self, export_settings) -> bytes:
         return self.__encode_from_image_tile(
@@ -387,10 +447,11 @@ class ExportImage:
         # Sequence image can't be exported, but it avoid to crash to check that default image exists
         # Else, it can crash when trying to access a non existing image
         if image.source in ['FILE', 'SEQUENCE'] and not image.is_dirty:
-            if image.packed_file is not None:
-                data = image.packed_file.data
+            packed_file = image.packed_file
+            if packed_file is not None:
+                data = packed_file.data
             else:
-                src_path = bpy.path.abspath(image.filepath_raw)
+                src_path = bpy.path.abspath(image.filepath_raw, library=image.library)
                 if os.path.isfile(src_path):
                     with open(src_path, 'rb') as f:
                         data = f.read()
