@@ -11,7 +11,6 @@
 #include "IMB_colormanagement_intern.hh"
 
 #include <cmath>
-#include <cstdlib>
 #include <cstring>
 #include <string>
 
@@ -2075,12 +2074,6 @@ void IMB_colormanagement_scene_linear_to_colorspace(float *buffer,
   processor->apply(img);
 }
 
-static bool image_upload_direct_enabled()
-{
-  const char *env = std::getenv("BLENDER_VRCHAT_OPT_IMAGE_UPLOAD_DIRECT");
-  return !(env && std::strcmp(env, "0") == 0);
-}
-
 void IMB_colormanagement_imbuf_to_byte_texture(uchar *out_buffer,
                                                const int offset_x,
                                                const int offset_y,
@@ -2099,7 +2092,6 @@ void IMB_colormanagement_imbuf_to_byte_texture(uchar *out_buffer,
 
   const uchar *in_buffer = ibuf->byte_data();
   const bool use_premultiply = IMB_alpha_affects_rgb(ibuf) && store_premultiplied;
-  const bool use_memcpy = !use_premultiply && image_upload_direct_enabled();
 
   for (int y = 0; y < height; y++) {
     const size_t in_offset = (offset_y + y) * ibuf->x + offset_x;
@@ -2116,17 +2108,8 @@ void IMB_colormanagement_imbuf_to_byte_texture(uchar *out_buffer,
         out[3] = in[3];
       }
     }
-    else if (use_memcpy) {
-      std::memcpy(out, in, size_t(width) * 4);
-    }
     else {
-      /* Copy only. */
-      for (int x = 0; x < width; x++, in += 4, out += 4) {
-        out[0] = in[0];
-        out[1] = in[1];
-        out[2] = in[2];
-        out[3] = in[3];
-      }
+      std::memcpy(out, in, size_t(width) * 4);
     }
   }
 }

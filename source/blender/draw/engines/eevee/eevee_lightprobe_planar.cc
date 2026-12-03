@@ -2,8 +2,6 @@
  *
  * SPDX-License-Identifier: GPL-2.0-or-later */
 
-#include <cstdlib>
-#include <cstring>
 #include <limits>
 
 #include "eevee_lightprobe_planar.hh"
@@ -78,12 +76,6 @@ void PlanarProbeModule::end_sync()
   }
 }
 
-static bool planar_probe_frustum_enabled()
-{
-  const char *env = std::getenv("BLENDER_VRCHAT_OPT_EEVEE_PLANAR_PROBE_FRUSTUM");
-  return !(env && std::strcmp(env, "0") == 0);
-}
-
 static bool planar_influence_outside_frustum(const PlanarProbe &probe,
                                              const std::array<float4, 6> &planes)
 {
@@ -120,7 +112,6 @@ void PlanarProbeModule::set_view(const draw::View &main_view, int2 main_view_ext
   GBuffer &gbuf = inst_.gbuffer;
 
   Vector<PlanarProbe *, PLANAR_PROBE_MAX> visible_probes;
-  const bool cull = planar_probe_frustum_enabled();
   const auto frustum_planes = main_view.frustum_planes_get();
   int probe_index = 0;
   for (PlanarProbe &probe : inst_.light_probes.planar_map_.values()) {
@@ -129,7 +120,7 @@ void PlanarProbeModule::set_view(const draw::View &main_view, int2 main_view_ext
       break;
     }
     /* The viewport overlay applies a depth bias to its plane. */
-    if (!cull || (inst_.draw_overlays && probe.viewport_display) ||
+    if ((inst_.draw_overlays && probe.viewport_display) ||
         !planar_influence_outside_frustum(probe, frustum_planes))
     {
       visible_probes.append(&probe);
@@ -139,7 +130,7 @@ void PlanarProbeModule::set_view(const draw::View &main_view, int2 main_view_ext
 
   /* TODO resolution percentage. */
   int2 extent = main_view_extent;
-  int layer_count = cull ? num_probes : int(inst_.light_probes.planar_map_.size());
+  int layer_count = num_probes;
 
   const gpu::TextureFormat depth_format = gpu::TextureFormat::SFLOAT_32_DEPTH;
 

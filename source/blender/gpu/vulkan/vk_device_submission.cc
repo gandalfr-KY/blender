@@ -8,8 +8,6 @@
 
 #include <chrono>
 #include <condition_variable>
-#include <cstdlib>
-#include <cstring>
 #include <thread>
 
 #include "BLI_mutex.hh"
@@ -21,12 +19,6 @@
 #include "CLG_log.h"
 
 namespace blender {
-
-static bool vk_discard_pressure_flush_enabled()
-{
-  const char *env = std::getenv("BLENDER_VRCHAT_OPT_VK_DISCARD_PRESSURE_FLUSH");
-  return !(env && std::strcmp(env, "0") == 0);
-}
 
 static CLG_LogRef LOG = {"gpu.vulkan"};
 
@@ -101,12 +93,10 @@ TimelineValue VKDevice::render_graph_submit(render_graph::VKRenderGraph *render_
 
   if (wait_for_completion) {
     wait_for_timeline(timeline);
-    if (vk_discard_pressure_flush_enabled()) {
-      /* A completed submit can leave the runner idle with no further task to trigger GC.
-       * The discard pool serializes collectors and locks the tracker from inside resource
-       * removal, as on the submission thread. Neither lock is held across the wait. */
-      orphaned_data.destroy_discarded_resources(*this, submission_finished_timeline_get());
-    }
+    /* A completed submit can leave the runner idle with no further task to trigger GC.
+     * The discard pool serializes collectors and locks the tracker from inside resource
+     * removal, as on the submission thread. Neither lock is held across the wait. */
+    orphaned_data.destroy_discarded_resources(*this, submission_finished_timeline_get());
   }
   return timeline;
 }

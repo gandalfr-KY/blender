@@ -156,9 +156,7 @@ class DXGIMemoryBudget {
     if (factory_) {
       factory_->Release();
     }
-    if (library_) {
-      FreeLibrary(library_);
-    }
+    /* Keep DXGI loaded through process teardown. */
   }
 
   GPUMemoryBudget query(Span<uint8_t> luid,

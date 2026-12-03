@@ -7,6 +7,7 @@
  */
 
 #include <algorithm>
+#include <chrono>
 #include <mutex>
 #include <unordered_map>
 #include <utility>
@@ -33,6 +34,10 @@ namespace blender::gpu {
 
 struct StagingBytes {
   uint64_t unsubmitted_bytes = 0;
+  std::chrono::steady_clock::time_point budget_checked_at{};
+  GPUMemoryBudget ram_budget{};
+  GPUMemoryBudget vram_budget{};
+  uint64_t pending_at_budget_check = 0;
   Vector<std::pair<TimelineValue, uint64_t>> submitted_batches;
 
   void prune(const TimelineValue finished)
@@ -47,6 +52,10 @@ static std::unordered_map<VKContext *, StagingBytes> staging_bytes_by_context;
 void vk_texture_staging_pressure_check(VKContext &context, uint64_t bytes)
 {
   const TimelineValue finished = VKBackend::get().device.submission_finished_timeline_get();
+  const bool framebuffer_rendering = context.has_active_framebuffer() &&
+                                     context.active_framebuffer_get()->is_rendering();
+  GPUMemoryBudget ram;
+  GPUMemoryBudget vram;
   uint64_t pending;
   {
     std::scoped_lock lock(staging_bytes_mutex);
@@ -57,14 +66,31 @@ void vk_texture_staging_pressure_check(VKContext &context, uint64_t bytes)
     for (const auto &batch : entry.submitted_batches) {
       pending += batch.second;
     }
+
+    entry.pending_at_budget_check = std::min(entry.pending_at_budget_check, pending);
+
+    if (framebuffer_rendering) {
+      return;
+    }
+
+    const auto now = std::chrono::steady_clock::now();
+    const GPUMemoryBudget &budget = entry.ram_budget.valid ? entry.ram_budget : entry.vram_budget;
+    const uint64_t headroom = std::min(budget.headroom_bytes, budget.budget_bytes);
+    const bool pending_grew = budget.valid && pending > entry.pending_at_budget_check &&
+                              pending - entry.pending_at_budget_check >=
+                                  std::max<uint64_t>(1, headroom / 128);
+    if (entry.budget_checked_at == std::chrono::steady_clock::time_point{} ||
+        now - entry.budget_checked_at >= std::chrono::milliseconds(50) || pending_grew)
+    {
+      entry.ram_budget = GPU_memory_budget_query_system();
+      entry.vram_budget = GPU_memory_budget_query();
+      entry.pending_at_budget_check = pending;
+      entry.budget_checked_at = now;
+    }
+    ram = entry.ram_budget;
+    vram = entry.vram_budget;
   }
 
-  if (context.has_active_framebuffer() && context.active_framebuffer_get()->is_rendering()) {
-    return;
-  }
-
-  const GPUMemoryBudget ram = GPU_memory_budget_query_system();
-  const GPUMemoryBudget vram = GPU_memory_budget_query();
   const bool vram_pressure = vram.valid && vram.headroom_bytes < vram.budget_bytes / 4;
   if (ram.valid) {
     const uint64_t headroom = std::min(ram.headroom_bytes, ram.budget_bytes);
@@ -259,6 +285,9 @@ TimelineValue VKContext::flush_render_graph(RenderGraphFlushFlags flags,
       StagingBytes &entry = it->second;
       if (bool(flags & RenderGraphFlushFlags::WAIT_FOR_COMPLETION)) {
         entry.prune(timeline);
+        if (entry.submitted_batches.is_empty()) {
+          entry.pending_at_budget_check = 0;
+        }
       }
       else if (entry.unsubmitted_bytes > 0) {
         entry.submitted_batches.append({timeline, entry.unsubmitted_bytes});

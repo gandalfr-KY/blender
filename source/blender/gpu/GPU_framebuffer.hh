@@ -664,7 +664,6 @@ void GPU_offscreen_free(GPUOffScreen *offscreen);
 
 struct GPUViewport;
 
-bool GPU_offscreen_pool_enabled();
 GPUOffScreen *GPU_offscreen_pool_acquire(
     int width, int height, gpu::TextureFormat format, GPUViewport **r_viewport, char err_out[256]);
 /** Return a lease or free both resources if it is ineligible. */

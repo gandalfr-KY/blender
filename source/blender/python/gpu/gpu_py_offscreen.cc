@@ -315,18 +315,7 @@ static PyObject *pygpu_offscreen__tp_new(PyTypeObject * /*self*/, PyObject *args
 
   if (GPU_context_active_get()) {
     const auto format = gpu::TextureFormat(pygpu_textureformat.value_found);
-    if (GPU_offscreen_pool_enabled()) {
-      ofs = GPU_offscreen_pool_acquire(width, height, format, &viewport, err_out);
-    }
-    else {
-      ofs = GPU_offscreen_create(width,
-                                 height,
-                                 true,
-                                 format,
-                                 GPU_TEXTURE_USAGE_SHADER_READ | GPU_TEXTURE_USAGE_HOST_READ,
-                                 false,
-                                 err_out);
-    }
+    ofs = GPU_offscreen_pool_acquire(width, height, format, &viewport, err_out);
   }
   else {
     STRNCPY_UTF8(err_out, "No active GPU context found");

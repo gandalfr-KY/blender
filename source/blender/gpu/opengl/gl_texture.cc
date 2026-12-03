@@ -7,7 +7,6 @@
  */
 
 #include <cstdint>
-#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <string>
@@ -207,14 +206,10 @@ void GLTexture::update_sub(int mip,
     return;
   }
 
-  static const bool use_gl_unpack_row_length = [] {
-    const char *env = std::getenv("BLENDER_VRCHAT_OPT_GL_UPLOAD_ROW_LENGTH");
-    return env == nullptr || std::strcmp(env, "0") != 0;
-  }();
   const bool convert_half = type == GPU_DATA_FLOAT && is_half_float(format_);
   const bool convert_short = type == GPU_DATA_INT && format_ == TextureFormat::SINT_16_16;
   const bool has_strided_rows = !ELEM(unpack_row_length, 0, extent[0]);
-  const bool use_pixel_store = use_gl_unpack_row_length && has_strided_rows &&
+  const bool use_pixel_store = has_strided_rows &&
                                ELEM(type_, GPU_TEXTURE_2D, GPU_TEXTURE_2D_ARRAY) &&
                                !(format_flag_ & GPU_FORMAT_COMPRESSED) && !convert_half &&
                                !convert_short &&

@@ -1686,7 +1686,7 @@ void DRW_draw_render_loop_offscreen(Depsgraph *depsgraph,
   DRWContext::Mode mode = is_xr_surface ? DRWContext::VIEWPORT_XR : DRWContext::VIEWPORT_RENDER;
 
   DRWContext draw_ctx(mode, depsgraph, render_viewport, context, region, v3d);
-  const bool reuse_offscreen = !is_xr_surface && GPU_offscreen_pool_enabled();
+  const bool reuse_offscreen = !is_xr_surface;
   if (reuse_offscreen) {
     const Scene *scene = DEG_get_input_scene(depsgraph);
     draw_ctx.reset_offscreen_history = GPU_viewport_prepare_offscreen_draw(

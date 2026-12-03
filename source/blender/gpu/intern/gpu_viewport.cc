@@ -274,7 +274,7 @@ void GPU_viewport_bind_from_offscreen(GPUViewport *viewport, GPUOffScreen *ofs, 
   gpu::Texture *color, *depth;
   gpu::FrameBuffer *fb;
   const int2 size(GPU_offscreen_width(ofs), GPU_offscreen_height(ofs));
-  viewport->reuse_offscreen_colors = !is_xr_surface && GPU_offscreen_pool_enabled();
+  viewport->reuse_offscreen_colors = !is_xr_surface;
   const bool reuse_colors = viewport->reuse_offscreen_colors && viewport->size == size &&
                             viewport->color_render_tx[0] && viewport->color_overlay_tx[0] &&
                             GPU_texture_format(viewport->color_render_tx[0]) ==

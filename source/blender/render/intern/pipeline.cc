@@ -10,7 +10,6 @@
 
 #include <cerrno>
 #include <cstddef>
-#include <cstdlib>
 #include <cstring>
 #include <forward_list>
 #include <memory>
@@ -151,15 +150,6 @@ static struct {
   Map<const void *, Render *> interactive_compositor_renders;
 } RenderGlobal;
 
-static bool pipeline_depsgraph_reuse_enabled()
-{
-  static const bool enabled = [] {
-    const char *value = BLI_getenv("BLENDER_VRCHAT_OPT_PIPELINE_DEPSGRAPH_REUSE");
-    return value == nullptr || std::strcmp(value, "0") != 0;
-  }();
-  return enabled;
-}
-
 struct IdleRenderGraph {
   Render *owner = nullptr;
   Depsgraph *graph = nullptr;
@@ -168,7 +158,32 @@ struct IdleRenderGraph {
 
 /* Idle graphs are owned by the cache. The active pipeline graph is owned by the render. */
 static std::mutex idle_render_graphs_mutex;
-static Vector<IdleRenderGraph> idle_pipeline_graphs;
+struct IdlePipelineGraph {
+  Render *owner;
+  Depsgraph *graph;
+  Main *bmain;
+  Scene *scene;
+  ViewLayer *view_layer;
+
+  bool matches(const Main *main_filter,
+               const Scene *scene_filter,
+               const ViewLayer *view_layer_filter) const
+  {
+    return (!main_filter || bmain == main_filter) && (!scene_filter || scene == scene_filter) &&
+           (!view_layer_filter || view_layer == view_layer_filter);
+  }
+};
+
+/* Registry readers may iterate a Main's graphs after releasing the registry mutex. Park idle
+ * pipeline graphs under a private Main with no readers so workers can safely free them. */
+static Main *idle_pipeline_registry_main()
+{
+  /* Opaque non-null key for the depsgraph registry; never dereferenced while parked or freed. */
+  static char sentinel;
+  return reinterpret_cast<Main *>(&sentinel);
+}
+
+static Vector<IdlePipelineGraph> idle_pipeline_graphs;
 /* A full engine graph can be large. Keep only the last still render's graph. */
 static IdleRenderGraph idle_engine_graph;
 
@@ -190,11 +205,11 @@ static void render_still_engine_depsgraph_free(Depsgraph *graph)
   /* Evaluated geometry may own GPU buffers. Use the current context or the shared draw context. */
   const bool active_context = GPU_context_active_get() != nullptr;
   const bool enabled_context = !active_context && DRW_gpu_context_try_enable();
-  if (active_context) {
+  if (active_context || enabled_context) {
     GPU_render_begin();
   }
   DEG_graph_free(graph);
-  if (active_context) {
+  if (active_context || enabled_context) {
     GPU_render_end();
   }
   if (enabled_context) {
@@ -247,29 +262,26 @@ static Depsgraph *idle_render_graph_evict(IdleRenderGraph &cached, const bool de
   return std::exchange(cached, IdleRenderGraph{}).graph;
 }
 
-static Depsgraph *render_pipeline_depsgraph_take(Render *re, const bool reuse)
+static Depsgraph *render_pipeline_depsgraph_take(Render *re,
+                                                 const bool reuse,
+                                                 const ViewLayer *view_layer = nullptr)
 {
-  if (!pipeline_depsgraph_reuse_enabled()) {
-    return nullptr;
-  }
   Depsgraph *graph = nullptr;
   Vector<Depsgraph *> stale_graphs;
   {
     std::scoped_lock lock(idle_render_graphs_mutex);
     for (int64_t i = idle_pipeline_graphs.size(); i-- > 0;) {
-      IdleRenderGraph &cached = idle_pipeline_graphs[i];
-      if (cached.owner != re && !cached.dirty) {
+      const IdlePipelineGraph cached = idle_pipeline_graphs[i];
+      if (cached.owner != re) {
         continue;
       }
-      const bool use_cached = reuse && cached.owner == re && !cached.dirty;
-      if (Depsgraph *owned = idle_render_graph_evict(cached, false)) {
-        idle_pipeline_graphs.remove_and_reorder(i);
-        if (use_cached) {
-          graph = owned;
-        }
-        else {
-          stale_graphs.append(owned);
-        }
+      idle_pipeline_graphs.remove_and_reorder(i);
+      if (reuse && !graph && cached.matches(re->main, re->scene, view_layer)) {
+        DEG_graph_replace_owners(cached.graph, cached.bmain, cached.scene, cached.view_layer);
+        graph = cached.graph;
+      }
+      else {
+        stale_graphs.append(cached.graph);
       }
     }
   }
@@ -294,10 +306,6 @@ static void idle_render_graphs_invalidate(const Render *owner,
                                           const ViewLayer *view_layer,
                                           const bool destroy_owner = false)
 {
-  if (!pipeline_depsgraph_reuse_enabled()) {
-    return;
-  }
-
   Vector<Depsgraph *> stale_graphs;
   Depsgraph *stale_engine_graph = nullptr;
   {
@@ -311,16 +319,10 @@ static void idle_render_graphs_invalidate(const Render *owner,
           idle_engine_graph, destroy_owner && idle_engine_graph.owner == owner);
     }
     for (int64_t i = idle_pipeline_graphs.size(); i-- > 0;) {
-      IdleRenderGraph &cached = idle_pipeline_graphs[i];
-      if (cached.dirty || ((!owner || cached.owner == owner) &&
-                           render_graph_matches(cached.graph, bmain, scene, view_layer)))
-      {
-        if (Depsgraph *graph = idle_render_graph_evict(cached,
-                                                       destroy_owner && cached.owner == owner))
-        {
-          idle_pipeline_graphs.remove_and_reorder(i);
-          stale_graphs.append(graph);
-        }
+      const IdlePipelineGraph &cached = idle_pipeline_graphs[i];
+      if ((!owner || cached.owner == owner) && cached.matches(bmain, scene, view_layer)) {
+        stale_graphs.append(cached.graph);
+        idle_pipeline_graphs.remove_and_reorder(i);
       }
     }
   }
@@ -2096,20 +2098,31 @@ static void render_init_depsgraph(Render *re, const bool reuse = false)
   Scene *scene = re->scene;
   ViewLayer *view_layer = BKE_view_layer_default_render(re->scene);
 
-  Depsgraph *graph = render_pipeline_depsgraph_take(re, reuse);
+  Depsgraph *graph = render_pipeline_depsgraph_take(re, reuse, view_layer);
   if (graph && !render_graph_matches(graph, re->main, scene, view_layer)) {
     DEG_graph_free(graph);
     graph = nullptr;
   }
 
+  const bool reused_graph = graph != nullptr;
   if (!graph) {
     graph = DEG_graph_new(re->main, scene, view_layer, DAG_EVAL_RENDER);
     DEG_debug_name_set(graph, "RENDER PIPELINE");
   }
   re->pipeline_depsgraph = graph;
 
+  if (reused_graph) {
+    DEG_graph_mark_cows_for_sync_before_rebuild(re->pipeline_depsgraph);
+  }
+
   /* Make sure there is a correct evaluated scene pointer. */
   DEG_graph_build_for_render_pipeline(re->pipeline_depsgraph);
+  if (reused_graph) {
+    /* Idle graphs are outside the source Main's registry and miss its update tags. */
+    DEG_foreach_ID(graph, [&](ID *id) {
+      DEG_graph_id_tag_update(re->main, re->pipeline_depsgraph, id, 0);
+    });
+  }
 
   /* Update immediately so we have proper evaluated scene. */
   render_update_depsgraph(re);
@@ -2132,7 +2145,13 @@ static void render_pipeline_free(Render *re, bool retain_depsgraph = false)
   if (retain_depsgraph && re->pipeline_depsgraph) {
     BLI_assert(BLI_thread_is_main());
     std::scoped_lock lock(idle_render_graphs_mutex);
-    idle_pipeline_graphs.append({re, std::exchange(re->pipeline_depsgraph, nullptr)});
+    Depsgraph *graph = std::exchange(re->pipeline_depsgraph, nullptr);
+    idle_pipeline_graphs.append({re,
+                                 graph,
+                                 DEG_get_bmain(graph),
+                                 DEG_get_input_scene(graph),
+                                 DEG_get_input_view_layer(graph)});
+    DEG_graph_replace_owners(graph, idle_pipeline_registry_main(), nullptr, nullptr);
   }
   else {
     render_pipeline_depsgraph_free(re);
@@ -2153,11 +2172,10 @@ void RE_RenderFrame(Render *re,
 {
   CLOG_INFO(&LOG, "Rendering frame %d", frame);
 
-  const bool reuse_pipeline_depsgraph = pipeline_depsgraph_reuse_enabled() && BLI_thread_is_main();
+  const bool reuse_pipeline_depsgraph = BLI_thread_is_main();
   const bool was_global_main = bmain == G_MAIN;
   const unsigned int scene_uid = scene->id.session_uid;
-  render_callback_exec_id(
-      re, pipeline_depsgraph_reuse_enabled() ? bmain : re->main, &scene->id, BKE_CB_EVT_RENDER_INIT);
+  render_callback_exec_id(re, bmain, &scene->id, BKE_CB_EVT_RENDER_INIT);
 
   /* Ugly global still...
    * is to prevent preview events and signal subdivision-surface etc to make full resolution. */

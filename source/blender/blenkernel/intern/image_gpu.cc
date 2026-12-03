@@ -7,8 +7,6 @@
  */
 
 #include <algorithm>
-#include <cstdlib>
-#include <cstring>
 #include <mutex>
 
 #include "MEM_guardedalloc.h"
@@ -402,20 +400,11 @@ void BKE_image_ensure_gpu_texture(Image *image, ImageUser *iuser)
  * retrieval of images of type viewer. If use_tile_mapping is true and the image is a tiled images,
  * the returned texture will be a 2D texture array with a mapping texture to sampling the image at
  * arbitrary tiles, otherwise, only the tile in the image user will be retrieved. */
-static bool clean_imbuf_release_enabled()
-{
-  static const bool enabled = [] {
-    const char *env = std::getenv("BLENDER_VRCHAT_OPT_CLEAN_IMBUF_RELEASE");
-    return !(env && std::strcmp(env, "0") == 0);
-  }();
-  return enabled;
-}
-
 static void image_release_clean_gpu_source(Image &image, ImBuf &ibuf)
 {
-  if (!clean_imbuf_release_enabled() || !BLI_thread_is_main() || G.is_rendering ||
-      image.source != IMA_SRC_FILE || image.type != IMA_TYPE_IMAGE ||
-      (image.flag & IMA_USE_VIEWS) || (image.runtime->gpuflag & IMA_GPU_MIPMAP_UPDATE_DISABLED) ||
+  if (!BLI_thread_is_main() || G.is_rendering || image.source != IMA_SRC_FILE ||
+      image.type != IMA_TYPE_IMAGE || (image.flag & IMA_USE_VIEWS) ||
+      (image.runtime->gpuflag & IMA_GPU_MIPMAP_UPDATE_DISABLED) ||
       BKE_image_has_packedfile(&image))
   {
     return;
@@ -714,15 +703,6 @@ void BKE_image_free_anim_gputextures(Main *bmain)
   }
 }
 
-static bool image_vram_lru_enabled()
-{
-  static const bool enabled = [] {
-    const char *env = std::getenv("BLENDER_VRCHAT_OPT_IMAGE_VRAM_LRU");
-    return !(env && std::strcmp(env, "0") == 0);
-  }();
-  return enabled;
-}
-
 static uint64_t image_gpu_texture_size(const gpu::Texture *texture)
 {
   using gpu::TextureFormat;
@@ -812,8 +792,7 @@ void BKE_image_free_old_gputextures(Main *bmain)
 
   static int64_t last_pressure_check = -1;
   if (bmain && U.textimeout != 0 && BLI_thread_is_main() && !G.is_rendering &&
-      ctime != last_pressure_check &&
-      image_vram_lru_enabled())
+      ctime != last_pressure_check)
   {
     last_pressure_check = ctime;
     image_gpu_evict_under_pressure(*bmain, ctime);
@@ -962,15 +941,6 @@ static void gpu_texture_update_unscaled(gpu::Texture *tex,
   GPU_texture_update_sub(tex, data_format, data, x, y, math::max(layer, 0), w, h, 1, tex_stride);
 }
 
-static bool image_upload_direct_enabled()
-{
-  static const bool enabled = [] {
-    const char *env = std::getenv("BLENDER_VRCHAT_OPT_IMAGE_UPLOAD_DIRECT");
-    return !(env && std::strcmp(env, "0") == 0);
-  }();
-  return enabled;
-}
-
 static void gpu_texture_update_from_ibuf(
     gpu::Texture *tex, Image *ima, ImBuf *ibuf, ImageTile *tile, int x, int y, int w, int h)
 {
@@ -1023,11 +993,10 @@ static void gpu_texture_update_from_ibuf(
   else {
     /* Byte image is in original colorspace from the file, and may need conversion. */
     const bool is_data = IMB_colormanagement_space_is_data(ibuf->byte_buffer.colorspace);
-    const bool copy_only = !is_data && image_upload_direct_enabled() && rect &&
-                           !(IMB_alpha_affects_rgb(ibuf) && store_premultiplied) &&
-                           (IMB_colormanagement_space_is_scene_linear_srgb(
-                                ibuf->byte_buffer.colorspace) ||
-                            IMB_colormanagement_space_is_scene_linear(ibuf->byte_buffer.colorspace));
+    const bool copy_only =
+        !is_data && rect && !(IMB_alpha_affects_rgb(ibuf) && store_premultiplied) &&
+        (IMB_colormanagement_space_is_scene_linear_srgb(ibuf->byte_buffer.colorspace) ||
+         IMB_colormanagement_space_is_scene_linear(ibuf->byte_buffer.colorspace));
     if (!scaled && (is_data || copy_only)) {
       if (copy_only) {
         tex_offset = 4 * (y * ibuf->x + x);

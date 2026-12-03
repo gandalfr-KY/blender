@@ -9,12 +9,10 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <cstring>
 
 #include "MEM_guardedalloc.h"
 
 #include "BLI_math_base.h"
-#include "BLI_path_utils.hh"
 #include "BLI_string.h"
 #include "BLI_utildefines.h"
 
@@ -931,15 +929,6 @@ void GPU_offscreen_viewport_depth_detach(GPUOffScreen *offscreen)
   offscreen->depth->detach_from_framebuffers_except(keep);
 }
 
-bool GPU_offscreen_pool_enabled()
-{
-  static const bool enabled = [] {
-    const char *value = BLI_getenv("BLENDER_VRCHAT_OPT_OFFSCREEN_POOL");
-    return value == nullptr || std::strcmp(value, "0") != 0;
-  }();
-  return enabled;
-}
-
 static void offscreen_pool_evict(Context &ctx)
 {
   GPUOffScreen *ofs = ctx.idle_offscreens.first();
@@ -976,9 +965,6 @@ void GPU_offscreen_pool_clear()
 
 void GPU_offscreen_pool_invalidate()
 {
-  if (!GPU_offscreen_pool_enabled()) {
-    return;
-  }
   offscreen_pool_epoch.fetch_add(1);
   /* Inactive contexts drain their invalidated leases on activation or discard. */
   if (Context *ctx = Context::get(); ctx && !ctx->idle_offscreens.is_empty()) {
@@ -1076,7 +1062,8 @@ static bool offscreen_pool_try_retain(GPUOffScreen *ofs,
   gpu::FrameBuffer *fb = framebuffers[0].fb;
   const auto saved_fbs = Span(FrameBufferStack.framebuffers, FrameBufferStack.top);
   if (framebuffers[1].fb || ctx->active_fb == fb || saved_fbs.contains(fb) ||
-      ofs->color->has_other_framebuffer(fb))
+      ofs->color->has_other_framebuffer(fb) ||
+      (ofs->depth && ofs->depth->has_other_framebuffer(fb)))
   {
     return false;
   }
