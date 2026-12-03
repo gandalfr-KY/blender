@@ -80,7 +80,7 @@ from .fbx_utils import (
     # Animation.
     AnimationCurveNodeWrapper,
     # Objects.
-    ObjectWrapper, fbx_name_class, ensure_object_not_in_edit_mode,
+    DupliIndex, ObjectWrapper, fbx_export_fast_enabled, fbx_name_class, ensure_object_not_in_edit_mode,
     # Top level.
     FBXExportSettingsMedia, FBXExportSettings, FBXExportData,
 )
@@ -2264,14 +2264,20 @@ def fbx_animations_do(scene_data, ref_id, f_start, f_end, start_zero, objects=No
 
     if objects is not None:
         # Add bones and duplis!
-        for ob_obj in tuple(objects):
-            if not ob_obj.is_object:
-                continue
-            if ob_obj.type == 'ARMATURE':
-                objects |= {bo_obj for bo_obj in ob_obj.bones if bo_obj in scene_data.objects}
-            for dp_obj in ob_obj.dupli_list_gen(depsgraph):
-                if dp_obj in scene_data.objects:
-                    objects.add(dp_obj)
+        dupli_index = DupliIndex() if fbx_export_fast_enabled() else None
+        try:
+            for ob_obj in tuple(objects):
+                if not ob_obj.is_object:
+                    continue
+                if ob_obj.type == 'ARMATURE':
+                    objects |= {bo_obj for bo_obj in ob_obj.bones if bo_obj in scene_data.objects}
+                for dp_obj in ob_obj.dupli_list_gen(depsgraph, dupli_index):
+                    if dp_obj in scene_data.objects:
+                        objects.add(dp_obj)
+        finally:
+            # Frame changes below invalidate the snapshot.
+            if dupli_index is not None:
+                dupli_index.clear()
     else:
         objects = scene_data.objects
 
@@ -2626,7 +2632,7 @@ def fbx_animations(scene_data):
     return animations, animated, frame_start, frame_end
 
 
-def fbx_data_from_scene(scene, depsgraph, settings):
+def fbx_data_from_scene(scene, depsgraph, settings, dupli_index=None):
     """
     Do some pre-processing over scene's data...
     """
@@ -2648,7 +2654,7 @@ def fbx_data_from_scene(scene, depsgraph, settings):
         ob_obj = ObjectWrapper(ob)
         objects[ob_obj] = None
         # Duplis...
-        for dp_obj in ob_obj.dupli_list_gen(depsgraph):
+        for dp_obj in ob_obj.dupli_list_gen(depsgraph, dupli_index):
             if dp_obj.type not in dp_objtypes:
                 continue
             objects[dp_obj] = None
@@ -2740,6 +2746,8 @@ def fbx_data_from_scene(scene, depsgraph, settings):
         if do_evaluate:
             # If modifiers has been altered need to update dependency graph.
             if backup_pose_positions or tmp_mods:
+                if dupli_index is not None:
+                    dupli_index.clear()
                 depsgraph.update()
             ob_to_convert = ob.evaluated_get(depsgraph)
             # NOTE: The dependency graph might be re-evaluating multiple times, which could
@@ -2795,6 +2803,8 @@ def fbx_data_from_scene(scene, depsgraph, settings):
             mod.show_render = show_render
             mod.show_viewport = show_viewport
         if backup_pose_positions or tmp_mods:
+            if dupli_index is not None:
+                dupli_index.clear()
             depsgraph.update()
 
         # In case "real" source object of that dupli did not yet still existed in data_meshes, create it now!
@@ -2951,6 +2961,8 @@ def fbx_data_from_scene(scene, depsgraph, settings):
     frame_start = scene.frame_start
     frame_end = scene.frame_end
     if settings.bake_anim:
+        if dupli_index is not None:
+            dupli_index.clear()
         # From objects & bones only for a start.
         # Kind of hack, we need a temp scene_data for object's space handling to bake animations...
         tmp_scdata = FBXExportData(
@@ -3199,6 +3211,12 @@ def fbx_scene_data_cleanup(scene_data):
     Some final cleanup...
     """
     # Delete temp meshes.
+    if fbx_export_fast_enabled():
+        temp_meshes = {me_key: me for me_key, me, free in scene_data.data_meshes.values() if free}
+        if temp_meshes:
+            bpy.data.batch_remove(ids=tuple(temp_meshes.values()))
+        return
+
     done_meshes = set()
     for me_key, me, free in scene_data.data_meshes.values():
         if free and me_key not in done_meshes:
@@ -3386,7 +3404,7 @@ def fbx_definitions_elements(root, scene_data):
     fbx_templates_generate(definitions, scene_data.templates)
 
 
-def fbx_objects_elements(root, scene_data):
+def fbx_objects_elements(root, scene_data, dupli_index=None):
     """
     Data (objects, geometry, material, textures, armatures, etc.).
     """
@@ -3423,7 +3441,7 @@ def fbx_objects_elements(root, scene_data):
         if ob_obj.is_dupli:
             continue
         fbx_data_object_elements(objects, ob_obj, scene_data)
-        for dp_obj in ob_obj.dupli_list_gen(scene_data.depsgraph):
+        for dp_obj in ob_obj.dupli_list_gen(scene_data.depsgraph, dupli_index):
             if dp_obj not in scene_data.objects:
                 continue
             fbx_data_object_elements(objects, dp_obj, scene_data)
@@ -3600,42 +3618,29 @@ def save_single(operator, scene, depsgraph, filepath="",
     print('\nFBX export starting... %r' % filepath)
     start_time = time.time()
 
-    # Generate some data about exported scene...
-    scene_data = fbx_data_from_scene(scene, depsgraph, settings)
-
-    # Enable multithreaded array compression in FBXElem and wait until all threads are done before exiting the context
-    # manager.
-    with encode_bin.FBXElem.enable_multithreading_cm():
-        # Writing elements into an FBX hierarchy can now begin.
-        root = elem_empty(None, b"")  # Root element has no id, as it is not saved per se!
-
-        # Mostly FBXHeaderExtension and GlobalSettings.
-        fbx_header_elements(root, scene_data)
-
-        # Documents and References are pretty much void currently.
-        fbx_documents_elements(root, scene_data)
-        fbx_references_elements(root, scene_data)
-
-        # Templates definitions.
-        fbx_definitions_elements(root, scene_data)
-
-        # Actual data.
-        fbx_objects_elements(root, scene_data)
-
-        # How data are inter-connected.
-        fbx_connections_elements(root, scene_data)
-
-        # Animation.
-        fbx_takes_elements(root, scene_data)
-
-        # Cleanup!
-        fbx_scene_data_cleanup(scene_data)
+    dupli_index = DupliIndex() if fbx_export_fast_enabled() else None
+    try:
+        scene_data = fbx_data_from_scene(scene, depsgraph, settings, dupli_index)
+        try:
+            # Wait for all array compression threads before cleaning up the scene.
+            with encode_bin.FBXElem.enable_multithreading_cm():
+                root = elem_empty(None, b"")  # The root element itself is not saved.
+                fbx_header_elements(root, scene_data)
+                fbx_documents_elements(root, scene_data)
+                fbx_references_elements(root, scene_data)
+                fbx_definitions_elements(root, scene_data)
+                fbx_objects_elements(root, scene_data, dupli_index)
+                fbx_connections_elements(root, scene_data)
+                fbx_takes_elements(root, scene_data)
+        finally:
+            fbx_scene_data_cleanup(scene_data)
+    finally:
+        if dupli_index is not None:
+            dupli_index.clear()
+        ObjectWrapper.cache_clear()
 
     # And we are done, all multithreaded tasks are complete, and we can write the whole thing to file!
     encode_bin.write(filepath, root, FBX_VERSION)
-
-    # Clear cached ObjectWrappers!
-    ObjectWrapper.cache_clear()
 
     # copy all collected files, if we did not embed them.
     if not media_settings.embed_textures:

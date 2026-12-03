@@ -4,12 +4,14 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 
 import math
+import os
 import time
 
 from collections import namedtuple
 from collections.abc import Iterable
 from itertools import zip_longest, chain
 from dataclasses import dataclass, field
+from functools import cache
 from typing import Callable
 import numpy as np
 
@@ -1543,6 +1545,36 @@ class AnimationCurveNodeWrapper:
 # Note it caches its instances, so that you may call several times ObjectWrapper(your_object)
 # with a minimal cost (just re-computing the key).
 
+@cache
+def fbx_export_fast_enabled():
+    return os.environ.get("BLENDER_VRCHAT_OPT_FBX_EXPORT_FAST") != "0"
+
+
+# Depsgraph iterator items are invalidated on the next step. Keep only original
+# IDs and copied instance data, and update the cached ObjectWrapper on yield.
+_DupliInstance = namedtuple("_DupliInstance", ("parent", "object", "num_id", "matrix"))
+
+
+class DupliIndex:
+    def __init__(self):
+        self._by_parent = None
+
+    def clear(self):
+        self._by_parent = None
+
+    def for_parent(self, depsgraph, parent_key):
+        if self._by_parent is None:
+            by_parent = {}
+            for dup in depsgraph.object_instances:
+                if parent := dup.parent:
+                    parent = parent.original
+                    instance = _DupliInstance(parent, dup.instance_object.original,
+                                              ObjectWrapper._get_dup_num_id(dup), dup.matrix_world.copy())
+                    by_parent.setdefault(get_blenderID_key(parent), []).append(instance)
+            self._by_parent = by_parent
+        return (ObjectWrapper(dup) for dup in self._by_parent.get(parent_key, ()))
+
+
 class MetaObjectWrapper(type):
     def __call__(cls, bdata, armature=None):
         if bdata is None:
@@ -1550,6 +1582,9 @@ class MetaObjectWrapper(type):
         dup_mat = None
         if isinstance(bdata, Object):
             key = get_blenderID_key(bdata)
+        elif isinstance(bdata, _DupliInstance):
+            key = "|".join((get_blenderID_key((bdata.parent, bdata.object)), bdata.num_id))
+            dup_mat = bdata.matrix.copy()
         elif isinstance(bdata, DepsgraphObjectInstance):
             if bdata.is_instance:
                 key = "|".join((get_blenderID_key((bdata.parent.original, bdata.instance_object.original)),
@@ -1626,19 +1661,23 @@ class ObjectWrapper(metaclass=MetaObjectWrapper):
             self.name = get_blenderID_name(bdata)
             self.bdata = bdata
             self._ref = None
-        elif isinstance(bdata, DepsgraphObjectInstance):
-            if bdata.is_instance:
-                # Note that dupli instance matrix is set by meta-class initialization.
-                self._tag = 'DP'
-                self.name = "|".join((get_blenderID_name((bdata.parent.original, bdata.instance_object.original)),
-                                      "Dupli", self._get_dup_num_id(bdata)))
-                self.bdata = bdata.instance_object.original
-                self._ref = bdata.parent.original
+        elif isinstance(bdata, _DupliInstance) or (isinstance(bdata, DepsgraphObjectInstance) and bdata.is_instance):
+            # The metaclass sets the matrix on every lookup, including cache hits.
+            if isinstance(bdata, _DupliInstance):
+                parent, original, num_id, _matrix = bdata
             else:
-                self._tag = 'OB'
-                self.name = get_blenderID_name(bdata)
-                self.bdata = bdata.object.original
-                self._ref = None
+                parent = bdata.parent.original
+                original = bdata.instance_object.original
+                num_id = self._get_dup_num_id(bdata)
+            self._tag = 'DP'
+            self.name = "|".join((get_blenderID_name((parent, original)), "Dupli", num_id))
+            self.bdata = original
+            self._ref = parent
+        elif isinstance(bdata, DepsgraphObjectInstance):
+            self._tag = 'OB'
+            self.name = get_blenderID_name(bdata)
+            self.bdata = bdata.object.original
+            self._ref = None
         else:  # isinstance(bdata, (Bone, PoseBone)):
             if isinstance(bdata, PoseBone):
                 bdata = armature.data.bones[bdata.name]
@@ -1881,8 +1920,10 @@ class ObjectWrapper(metaclass=MetaObjectWrapper):
                 return True
 
     # #### Duplis...
-    def dupli_list_gen(self, depsgraph):
+    def dupli_list_gen(self, depsgraph, dupli_index=None):
         if self._tag == 'OB' and self.bdata.is_instancer:
+            if dupli_index is not None:
+                return dupli_index.for_parent(depsgraph, self.key)
             return (ObjectWrapper(dup) for dup in depsgraph.object_instances
                     if dup.parent and ObjectWrapper(dup.parent.original) == self)
         return ()
