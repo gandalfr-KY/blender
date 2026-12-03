@@ -2538,6 +2538,19 @@ void OBJECT_OT_pointcloud_random_add(wmOperatorType *ot)
 /** \name Delete Object Operator
  * \{ */
 
+static Set<Object *> objects_in_override_collections(Main *bmain)
+{
+  Set<Object *> objects;
+  for (Collection &collection : bmain->collections) {
+    if (ID_IS_OVERRIDE_LIBRARY(&collection)) {
+      for (const CollectionObject &member : collection.gobject) {
+        objects.add(member.ob);
+      }
+    }
+  }
+  return objects;
+}
+
 void base_free_and_unlink(Main *bmain, Scene *scene, Object *ob)
 {
   if (ID_REAL_USERS(ob) <= 1 && ID_EXTRA_USERS(ob) == 0 &&
@@ -2558,6 +2571,82 @@ void base_free_and_unlink(Main *bmain, Scene *scene, Object *ob)
   DEG_id_tag_update_ex(bmain, &ob->id, ID_RECALC_BASE_FLAGS);
 
   BKE_scene_collections_object_remove(bmain, scene, ob, true);
+}
+
+void base_free_and_unlink_batch(Main *bmain, Scene *scene, const Span<Object *> objects)
+{
+  const auto unlink_individually = [&] {
+    for (Object *ob : objects) {
+      base_free_and_unlink(bmain, scene, ob);
+    }
+  };
+
+  if (objects.size() <= 1) {
+    unlink_individually();
+    return;
+  }
+
+  const Set<Object *> override_objects = objects_in_override_collections(bmain);
+  Vector<Object *> targets;
+  Set<ID *> input_ids;
+  for (Object *ob : objects) {
+    input_ids.add(&ob->id);
+  }
+
+  for (Object *ob : objects) {
+    /* Rigid body teardown can unlink and free objects itself. A deleted object's outgoing
+     * references can also change the user counts used to decide whether to unlink later objects. */
+    if (ob->rigidbody_constraint || ob->rigidbody_object) {
+      unlink_individually();
+      return;
+    }
+    bool references_other_target = false;
+    struct WalkData {
+      const Set<ID *> &input_ids;
+      bool &references_other_target;
+    } walk_data{input_ids, references_other_target};
+    BKE_library_foreach_ID_link(
+        bmain,
+        &ob->id,
+        [](LibraryIDLinkCallbackData *data) {
+          auto &walk = *static_cast<WalkData *>(data->user_data);
+          if ((data->cb_flag & (IDWALK_CB_USER | IDWALK_CB_USER_ONE)) &&
+              *data->id_pointer != data->owner_id && walk.input_ids.contains(*data->id_pointer))
+          {
+            walk.references_other_target = true;
+            return IDWALK_RET_STOP_ITER;
+          }
+          return IDWALK_RET_NOP;
+        },
+        &walk_data,
+        IDWALK_READONLY);
+    if (references_other_target ||
+        (ID_REAL_USERS(ob) <= 1 && ID_EXTRA_USERS(ob) == 0 &&
+         BKE_library_ID_is_indirectly_used(bmain, ob)))
+    {
+      unlink_individually();
+      return;
+    }
+    if (!override_objects.contains(ob)) {
+      targets.append(ob);
+    }
+  }
+
+  for (Object *ob : targets) {
+    DEG_id_tag_update_ex(bmain, &ob->id, ID_RECALC_BASE_FLAGS);
+  }
+
+  Set<ID *> ids_to_delete;
+  BKE_layer_collection_resync_forbid(*bmain);
+  const bool removed = BKE_scene_collections_object_unlink_batch(
+      bmain, scene, targets, ids_to_delete);
+  BKE_layer_collection_resync_allow(*bmain);
+  if (!ids_to_delete.is_empty()) {
+    BKE_id_multi_delete(bmain, ids_to_delete);
+  }
+  else if (removed) {
+    BKE_main_collection_sync(bmain);
+  }
 }
 
 void base_free_and_unlink_no_indirect_check(Main *bmain, Scene *scene, Object *ob)
@@ -2602,7 +2691,12 @@ static wmOperatorStatus object_delete_exec(bContext *C, wmOperator *op)
                "Light probe baking canceled because a volume light probe was deleted");
   }
 
-  CTX_DATA_BEGIN (C, Object *, ob, selected_objects) {
+  Vector<PointerRNA> selected_objects;
+  CTX_data_selected_objects(C, &selected_objects);
+  const bool batch_override_check = selected_objects.size() > 1;
+  std::optional<Set<Object *>> override_objects;
+  for (const PointerRNA &ptr : selected_objects) {
+    Object *ob = static_cast<Object *>(ptr.data);
     if (ob->id.tag & ID_TAG_INDIRECT) {
       /* Can this case ever happen? */
       BKE_reportf(op->reports,
@@ -2612,7 +2706,12 @@ static wmOperatorStatus object_delete_exec(bContext *C, wmOperator *op)
       continue;
     }
 
-    if (!BKE_lib_override_library_id_is_user_deletable(bmain, &ob->id)) {
+    if (batch_override_check && !override_objects) {
+      override_objects.emplace(objects_in_override_collections(bmain));
+    }
+    if (override_objects ? override_objects->contains(ob) :
+                           !BKE_lib_override_library_id_is_user_deletable(bmain, &ob->id))
+    {
       BKE_reportf(op->reports,
                   RPT_WARNING,
                   "Cannot delete object '%s' as it is used by override collections",
@@ -2643,8 +2742,6 @@ static wmOperatorStatus object_delete_exec(bContext *C, wmOperator *op)
       changed_count += 1;
     }
   }
-  CTX_DATA_END;
-
   if ((changed_count + tagged_count) == 0) {
     return OPERATOR_CANCELLED;
   }
@@ -2721,14 +2818,24 @@ void OBJECT_OT_delete(wmOperatorType *ot)
  * \{ */
 
 /* after copying objects, copied data should get new pointers */
-static void copy_object_set_idnew(bContext *C)
+static void copy_object_set_idnew(bContext *C, const bool use_batch = false)
 {
   Main *bmain = CTX_data_main(C);
 
-  CTX_DATA_BEGIN (C, Object *, ob, selected_editable_objects) {
-    BKE_libblock_relink_to_newid(bmain, &ob->id, ID_REMAP_SKIP_USER_CLEAR);
+  if (use_batch) {
+    Vector<ID *> roots;
+    CTX_DATA_BEGIN (C, Object *, ob, selected_editable_objects) {
+      roots.append(&ob->id);
+    }
+    CTX_DATA_END;
+    BKE_libblock_relink_to_newid_multiple(bmain, roots, ID_REMAP_SKIP_USER_CLEAR);
   }
-  CTX_DATA_END;
+  else {
+    CTX_DATA_BEGIN (C, Object *, ob, selected_editable_objects) {
+      BKE_libblock_relink_to_newid(bmain, &ob->id, ID_REMAP_SKIP_USER_CLEAR);
+    }
+    CTX_DATA_END;
+  }
 
 #ifndef NDEBUG
   /* Call to `BKE_libblock_relink_to_newid` above is supposed to have cleared all those flags. */
@@ -5091,7 +5198,7 @@ static wmOperatorStatus duplicate_exec(bContext *C, wmOperator *op)
   }
   CTX_DATA_END;
 
-  bool new_objects_created = false;
+  int new_objects_created = 0;
   for (DuplicateObjectLink &link : object_base_links) {
     object_add_duplicate_internal(bmain,
                                   link.base_src->object,
@@ -5099,7 +5206,7 @@ static wmOperatorStatus duplicate_exec(bContext *C, wmOperator *op)
                                   LIB_ID_DUPLICATE_IS_SUBPROCESS | LIB_ID_DUPLICATE_IS_ROOT_ID,
                                   &link.object_new);
     if (link.object_new) {
-      new_objects_created = true;
+      new_objects_created++;
     }
   }
 
@@ -5107,14 +5214,45 @@ static wmOperatorStatus duplicate_exec(bContext *C, wmOperator *op)
     return OPERATOR_CANCELLED;
   }
 
-  /* Sync that could tag the view_layer out of sync. */
-  for (DuplicateObjectLink &link : object_base_links) {
-    /* note that this is safe to do with this context iterator,
-     * the list is made in advance */
-    base_select(link.base_src, BA_DESELECT);
-    if (link.object_new) {
-      object_add_sync_base_collection(bmain, scene, view_layer, link.base_src, link.object_new);
-      object_add_sync_rigid_body(bmain, link.base_src->object, link.object_new);
+  bool batch_add = new_objects_created > 1;
+  if (batch_add) {
+    for (const DuplicateObjectLink &link : object_base_links) {
+      if (link.object_new && !(link.base_src->flag & BASE_ENABLED_AND_MAYBE_VISIBLE_IN_VIEWPORT)) {
+        batch_add = false;
+        break;
+      }
+    }
+  }
+  if (batch_add) {
+    for (const Scene &other_scene : bmain->scenes) {
+      if (other_scene.rigidbody_world != nullptr) {
+        batch_add = false;
+        break;
+      }
+    }
+  }
+
+  if (batch_add) {
+    Vector<std::pair<Object *, Object *>> additions;
+    for (DuplicateObjectLink &link : object_base_links) {
+      base_select(link.base_src, BA_DESELECT);
+      if (link.object_new) {
+        additions.append({link.base_src->object, link.object_new});
+      }
+    }
+    BKE_collection_object_add_from_batch(bmain, scene, additions);
+    for (const auto &[source, destination] : additions) {
+      object_add_sync_rigid_body(bmain, source, destination);
+    }
+  }
+  else {
+    /* Sync that could tag the view_layer out of sync. */
+    for (DuplicateObjectLink &link : object_base_links) {
+      base_select(link.base_src, BA_DESELECT);
+      if (link.object_new) {
+        object_add_sync_base_collection(bmain, scene, view_layer, link.base_src, link.object_new);
+        object_add_sync_rigid_body(bmain, link.base_src->object, link.object_new);
+      }
     }
   }
 
@@ -5141,7 +5279,7 @@ static wmOperatorStatus duplicate_exec(bContext *C, wmOperator *op)
   }
 
   /* Note that this will also clear newid pointers and tags. */
-  copy_object_set_idnew(C);
+  copy_object_set_idnew(C, new_objects_created > 1);
 
   ED_outliner_select_sync_from_object_tag(C);
 

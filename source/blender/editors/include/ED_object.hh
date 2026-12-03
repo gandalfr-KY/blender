@@ -258,6 +258,7 @@ void base_active_refresh(Main *bmain, Scene *scene, ViewLayer *view_layer);
  * \note now unlinks constraints as well.
  */
 void base_free_and_unlink(Main *bmain, Scene *scene, Object *ob);
+void base_free_and_unlink_batch(Main *bmain, Scene *scene, Span<Object *> objects);
 /**
  * Remove base from a specific scene.
  * `ob` must not be indirectly used.

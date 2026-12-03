@@ -13,7 +13,6 @@
 
 #include <fmt/format.h>
 
-#include <cstring>
 #include <mutex>
 #include <optional>
 
@@ -111,7 +110,8 @@ static bool collection_object_add(Main *bmain,
                                   Object *ob,
                                   CollectionLightLinking *light_linking,
                                   const int id_create_flag,
-                                  const bool add_us);
+                                  const bool add_us,
+                                  bool free_cache = true);
 
 /** \param id_create_flag: Creation/Copy ID management flags, e.g. #LIB_ID_CREATE_NO_MAIN. */
 static void collection_object_remove_no_gobject_hash(Main *bmain,
@@ -991,7 +991,7 @@ Object *BKE_collection_object_lookup_name(Collection &collection,
   const uint64_t revision = BKE_main_id_lookup_revision(ID_OB);
   auto &by_name = recursive ? index->recursive : index->direct;
   uint64_t &index_revision = recursive ? index->recursive_revision : index->direct_revision;
-  if (index_revision != revision || by_name.is_empty()) {
+  if (index_revision != revision) {
     by_name.clear();
     int position = 0;
     auto add = [&](Object *object) {
@@ -1027,7 +1027,7 @@ static void collection_object_cache_free(const Main *bmain,
                                          const int id_create_flag,
                                          const uint id_recalc_flag)
 {
-  if (BKE_main_id_lookup_enabled() && !(collection->id.tag & ID_TAG_COPIED_ON_EVAL)) {
+  if (!(collection->id.tag & ID_TAG_COPIED_ON_EVAL)) {
     std::lock_guard lock(collection_name_index_mutex);
     MEM_SAFE_DELETE(collection->runtime->object_name_index);
   }
@@ -1524,7 +1524,8 @@ static bool collection_object_add(Main *bmain,
                                   Object *ob,
                                   CollectionLightLinking *light_linking,
                                   const int id_create_flag,
-                                  const bool add_us)
+                                  const bool add_us,
+                                  const bool free_cache)
 {
   /* Cyclic dependency check. */
   if (ob->instance_collection) {
@@ -1551,7 +1552,9 @@ static bool collection_object_add(Main *bmain,
     cob->light_linking = *light_linking;
   }
   BLI_addtail(&collection->gobject, cob);
-  BKE_collection_object_cache_free(bmain, collection, id_create_flag);
+  if (free_cache) {
+    BKE_collection_object_cache_free(bmain, collection, id_create_flag);
+  }
 
   if (add_us && (id_create_flag & LIB_ID_CREATE_NO_USER_REFCOUNT) == 0) {
     id_us_plus(&ob->id);
@@ -1763,6 +1766,50 @@ bool BKE_collection_viewlayer_object_add(Main *bmain,
   return BKE_collection_object_add_notest(bmain, collection, ob);
 }
 
+void BKE_collection_object_add_from_batch(Main *bmain,
+                                          Scene *scene,
+                                          const Span<std::pair<Object *, Object *>> objects)
+{
+  Map<Object *, Vector<Collection *>> source_collections;
+  for (const auto &[source, destination] : objects) {
+    source_collections.lookup_or_add_default(source);
+  }
+
+  FOREACH_SCENE_COLLECTION_BEGIN (scene, collection) {
+    if (!BKE_collection_is_content_editable(collection)) {
+      continue;
+    }
+    for (const CollectionObject &member : collection->gobject) {
+      if (Vector<Collection *> *collections = source_collections.lookup_ptr(member.ob)) {
+        collections->append(collection);
+      }
+    }
+  }
+  FOREACH_SCENE_COLLECTION_END;
+
+  Set<Collection *> dirty_collections;
+  for (const auto &[source, destination] : objects) {
+    const Span<Collection *> collections = source_collections.lookup(source);
+    if (collections.is_empty()) {
+      if (collection_object_add(
+              bmain, scene->master_collection, destination, nullptr, 0, true, false))
+      {
+        dirty_collections.add(scene->master_collection);
+      }
+      continue;
+    }
+    for (Collection *collection : collections) {
+      if (collection_object_add(bmain, collection, destination, nullptr, 0, true, false)) {
+        dirty_collections.add(collection);
+      }
+    }
+  }
+  for (Collection *collection : dirty_collections) {
+    BKE_collection_object_cache_free(bmain, collection, 0);
+  }
+  BKE_main_collection_sync(bmain);
+}
+
 void BKE_collection_object_add_from(Main *bmain, Scene *scene, Object *ob_src, Object *ob_dst)
 {
   bool is_instantiated = false;
@@ -1876,6 +1923,42 @@ bool BKE_scene_collections_object_remove(Main *bmain, Scene *scene, Object *ob, 
   return scene_collections_object_remove(bmain, scene, ob, free_us, nullptr);
 }
 
+bool BKE_scene_collections_object_unlink_batch(Main *bmain,
+                                               Scene *scene,
+                                               const Span<Object *> objects,
+                                               Set<ID *> &r_ids_to_delete)
+{
+  bool removed = false;
+  const int id_create_flag = (scene->id.tag & ID_TAG_NO_MAIN) ? LIB_ID_CREATE_NO_MAIN : 0;
+  Set<Object *> targets;
+  targets.add_multiple(objects);
+
+  FOREACH_SCENE_COLLECTION_BEGIN (scene, collection) {
+    if (!BKE_collection_is_content_editable(collection)) {
+      continue;
+    }
+    collection_gobject_hash_ensure(collection);
+    for (CollectionObject &member : collection->gobject.items_mutable()) {
+      Object *ob = member.ob;
+      if (!targets.contains(ob) || r_ids_to_delete.contains(&ob->id)) {
+        continue;
+      }
+      collection_object_remove(bmain, collection, ob, id_create_flag, false);
+      /* Mirror the local object extra-user handling in #BKE_id_free_us. */
+      if (ob->id.us == 1 && !ID_IS_LINKED(ob)) {
+        id_us_clear_real(&ob->id);
+      }
+      if (ob->id.us == 0) {
+        r_ids_to_delete.add(&ob->id);
+      }
+      removed = true;
+    }
+  }
+  FOREACH_SCENE_COLLECTION_END;
+
+  return removed;
+}
+
 void BKE_collections_object_remove_invalids(Main *bmain)
 {
   BKE_collection_object_lookup_tag_dirty();
@@ -1908,6 +1991,24 @@ static void collection_missing_parents_remove(Collection *collection)
   }
 }
 
+static void collections_missing_parents_remove(Main *bmain)
+{
+  for (Collection &collection : bmain->collections) {
+    collection_missing_parents_remove(&collection);
+  }
+  for (Scene &scene : bmain->scenes) {
+    collection_missing_parents_remove(scene.master_collection);
+  }
+}
+
+void BKE_collections_child_remove_nulls(Main *bmain, const Span<Collection *> parents)
+{
+  for (Collection *parent : parents) {
+    collection_null_children_remove(parent);
+  }
+  collections_missing_parents_remove(bmain);
+}
+
 void BKE_collections_child_remove_nulls(Main *bmain,
                                         Collection *parent_collection,
                                         Collection *child_collection)
@@ -1929,12 +2030,7 @@ void BKE_collections_child_remove_nulls(Main *bmain,
       }
     }
 
-    for (Collection &collection : bmain->collections) {
-      collection_missing_parents_remove(&collection);
-    }
-    for (Scene &scene : bmain->scenes) {
-      collection_missing_parents_remove(scene.master_collection);
-    }
+    collections_missing_parents_remove(bmain);
   }
   else {
     for (CollectionParent &parent : child_collection->runtime->parents.items_mutable()) {

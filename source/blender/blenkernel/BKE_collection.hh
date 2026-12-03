@@ -9,10 +9,12 @@
  */
 
 #include <string>
+#include <utility>
 
 #include "BLI_iterator.h"
 #include "BLI_map.hh"
 #include "BLI_set.hh"
+#include "BLI_span.hh"
 #include "BLI_sys_types.h"
 
 #include "DNA_collection_types.h"
@@ -264,6 +266,15 @@ bool BKE_collection_object_add_notest(Main *bmain, Collection *collection, Objec
  * Logic is very similar to #BKE_collection_add_from_object()
  */
 void BKE_collection_object_add_from(Main *bmain, Scene *scene, Object *ob_src, Object *ob_dst);
+
+void BKE_collection_object_add_from_batch(Main *bmain,
+                                          Scene *scene,
+                                          Span<std::pair<Object *, Object *>> objects);
+bool BKE_scene_collections_object_unlink_batch(Main *bmain,
+                                               Scene *scene,
+                                               Span<Object *> objects,
+                                               Set<ID *> &r_ids_to_delete);
+
 /**
  * Remove ob from collection.
  */
@@ -313,6 +324,7 @@ void BKE_collections_object_remove_invalids(Main *bmain);
 void BKE_collections_child_remove_nulls(Main *bmain,
                                         Collection *parent_collection,
                                         Collection *child_collection);
+void BKE_collections_child_remove_nulls(Main *bmain, Span<Collection *> parents);
 
 /* Dependencies. */
 

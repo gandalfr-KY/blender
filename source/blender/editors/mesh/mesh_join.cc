@@ -13,6 +13,7 @@
 #include "BLI_listbase.h"
 #include "BLI_math_matrix.h"
 #include "BLI_math_matrix.hh"
+#include "BLI_map.hh"
 #include "BLI_vector.hh"
 #include "BLI_virtual_array.hh"
 
@@ -26,6 +27,7 @@
 
 #include "BKE_attribute.h"
 #include "BKE_attribute.hh"
+#include "BKE_collection.hh"
 #include "BKE_context.hh"
 #include "BKE_customdata.hh"
 #include "BKE_deform.hh"
@@ -222,6 +224,10 @@ static void join_shape_keys(Main *bmain,
       continue;
     }
     ensure_dst_key();
+    Vector<const KeyBlock *> src_blocks;
+    for (const KeyBlock &block : src_key->block) {
+      src_blocks.append(&block);
+    }
     for (const KeyBlock &src_kb : src_key->block) {
       if (key_names.add_as(src_kb.name)) {
         KeyBlock *dst_kb = BKE_keyblock_add(active_mesh.key, src_kb.name);
@@ -234,9 +240,11 @@ static void join_shape_keys(Main *bmain,
         key_data.take_front(vert_ranges[0].size()).copy_from(active_mesh_positions);
 
         /* Remap `KeyBlock::relative`. */
-        if (const KeyBlock *src_kb_relative = static_cast<KeyBlock *>(
-                BLI_findlink(&src_key->block, src_kb.relative)))
-        {
+        const KeyBlock *src_kb_relative = nullptr;
+        if (src_blocks.index_range().contains(src_kb.relative)) {
+          src_kb_relative = src_blocks[src_kb.relative];
+        }
+        if (src_kb_relative) {
           dst_kb->relative = key_names.index_of_as(src_kb_relative->name);
         }
       }
@@ -255,16 +263,27 @@ static void join_shape_keys(Main *bmain,
     const Span<float3> src_positions = src_mesh.vert_positions();
     const float4x4 transform = world_to_active_mesh * src_object.object_to_world();
 
+    Map<StringRef, const KeyBlock *> src_keys;
+    if (src_mesh.key) {
+      for (const KeyBlock &block : src_mesh.key->block) {
+        src_keys.add(block.name, &block);
+      }
+    }
+    Span<float3> transformed_positions;
+
     for (KeyBlock &kb : dst_key->block) {
       MutableSpan<float3> key_data(static_cast<float3 *>(kb.data), kb.totelem);
-      if (const KeyBlock *src_kb = src_mesh.key ? BKE_keyblock_find_name(src_mesh.key, kb.name) :
-                                                  nullptr)
-      {
+      const KeyBlock *src_kb = src_keys.lookup_default(kb.name, nullptr);
+      if (src_kb) {
         const Span<float3> src_kb_data(static_cast<float3 *>(src_kb->data), dst_range.size());
         math::transform_points(src_kb_data, transform, key_data.slice(dst_range));
       }
+      else if (!transformed_positions.is_empty()) {
+        key_data.slice(dst_range).copy_from(transformed_positions);
+      }
       else {
         math::transform_points(src_positions, transform, key_data.slice(dst_range));
+        transformed_positions = key_data.slice(dst_range);
       }
     }
   }
@@ -764,9 +783,7 @@ wmOperatorStatus join_objects_exec(bContext *C, wmOperator *op)
 
   BKE_mesh_nomain_to_mesh(dst_mesh, active_mesh, active_object, false);
 
-  for (Object *object : objects_to_join.as_span().drop_front(1)) {
-    object::base_free_and_unlink(bmain, scene, object);
-  }
+  object::base_free_and_unlink_batch(bmain, scene, objects_to_join.as_span().drop_front(1));
 
   /* old material array */
   for (const int a : IndexRange(active_object->totcol)) {
