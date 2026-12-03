@@ -7,6 +7,7 @@
  */
 
 #include <algorithm>
+#include <cstring>
 
 #include "MEM_guardedalloc.h"
 
@@ -24,6 +25,7 @@
 #include "BLI_listbase.h"
 #include "BLI_math_base.h"
 #include "BLI_multi_value_map.hh"
+#include "BLI_path_utils.hh"
 #include "BLI_string.h"
 #include "BLI_task.hh"
 #include "BLI_vector.hh"
@@ -132,6 +134,37 @@ struct BArrayCustomData {
   Map<eCustomDataType, Vector<BArrayState *>> trivial_arrays;
 };
 
+static bool editmesh_undo_reuse_enabled()
+{
+  static const bool enabled = [] {
+    const char *value = BLI_getenv("BLENDER_VRCHAT_OPT_EDITMESH_UNDO_REUSE");
+    return !(value && STREQ(value, "0"));
+  }();
+  return enabled;
+}
+
+enum TopologyArray : uint8_t {
+  FaceOffsets = 1 << 0,
+  EdgeVerts = 1 << 1,
+  CornerVert = 1 << 2,
+  CornerEdge = 1 << 3,
+};
+
+static uint8_t topology_attribute_bit(const bke::Attribute &attribute)
+{
+  if (attribute.name() == ".edge_verts") {
+    return EdgeVerts;
+  }
+  if (attribute.name() == ".corner_vert") {
+    return CornerVert;
+  }
+  if (attribute.name() == ".corner_edge") {
+    return CornerEdge;
+  }
+  return 0;
+}
+
+
 #  ifdef USE_ARRAY_STORE_RLE
 static bool um_customdata_layer_use_rle(const eCustomDataType type)
 {
@@ -170,6 +203,7 @@ struct UndoMesh {
   int shapenr;
 
 #ifdef USE_ARRAY_STORE
+  uint8_t shared_topology_mask;
   /* Null arrays are considered empty. */
   struct { /* most data is stored as 'custom' data */
     BArrayCustomData *vdata, *edata, *ldata, *pdata;
@@ -309,7 +343,8 @@ static BArrayCustomData *um_arraystore_cd_create(CustomData *cdata,
                                                  Span<bke::Attribute *> attributes,
                                                  const size_t data_len,
                                                  const int bs_index,
-                                                 const BArrayCustomData *bcd_reference)
+                                                 const BArrayCustomData *bcd_reference,
+                                              const uint8_t shared_topology_mask)
 {
   BArrayCustomData bcd;
 
@@ -333,6 +368,11 @@ static BArrayCustomData *um_arraystore_cd_create(CustomData *cdata,
 
   for (bke::Attribute *attribute : attributes) {
     const eCustomDataType type = *bke::attr_type_to_custom_data_type(attribute->data_type());
+    if (shared_topology_mask & topology_attribute_bit(*attribute)) {
+      /* Reserve the same slot in both shared and compacted steps. */
+      store_layer(type, nullptr, nullptr, data_len, bs_index, bcd_reference, index_in_type, bcd);
+      continue;
+    }
     switch (attribute->storage_type()) {
       case bke::AttrStorageType::Array: {
         const auto &data = std::get<bke::Attribute::ArrayData>(attribute->data());
@@ -423,7 +463,8 @@ static void *get_arraystore_data(const BArrayState *state,
 static void um_arraystore_cd_expand(const BArrayCustomData *bcd,
                                     CustomData *cdata,
                                     Span<bke::Attribute *> attributes,
-                                    const size_t data_len)
+                                    const size_t data_len,
+                                    const uint8_t shared_topology_mask)
 {
   if (bcd == nullptr) {
     return;
@@ -468,7 +509,9 @@ static void um_arraystore_cd_expand(const BArrayCustomData *bcd,
     int &i = index_in_type.lookup_or_add(type, 0);
     BLI_SCOPED_DEFER([&]() { i++; });
 
-    if (attribute->storage_type() == bke::AttrStorageType::Single) {
+    if (attribute->storage_type() == bke::AttrStorageType::Single ||
+        (shared_topology_mask & topology_attribute_bit(*attribute)))
+    {
       continue;
     }
 
@@ -530,9 +573,69 @@ static MultiValueMap<bke::AttrDomain, bke::Attribute *> get_attributes_by_domain
 /**
  * Move data from allocated arrays to de-duplicated states and clear arrays.
  */
+static uint8_t keep_live_topology(Mesh &mesh, const UndoMesh *reference)
+{
+  uint8_t mask = 0;
+  for (bke::Attribute &attribute : mesh.attribute_storage.wrap()) {
+    const uint8_t bit = topology_attribute_bit(attribute);
+    if (!bit || attribute.storage_type() != bke::AttrStorageType::Array) {
+      continue;
+    }
+    if (!reference) {
+      mask |= bit;
+      continue;
+    }
+    if (!(reference->shared_topology_mask & bit)) {
+      continue;
+    }
+    const bke::Attribute *other = reference->mesh->attribute_storage.wrap().lookup(attribute.name());
+    if (!other || attribute.domain() != other->domain() ||
+        attribute.data_type() != other->data_type() ||
+        other->storage_type() != bke::AttrStorageType::Array)
+    {
+      continue;
+    }
+    const auto &a = std::get<bke::Attribute::ArrayData>(attribute.data());
+    const auto &b = std::get<bke::Attribute::ArrayData>(other->data());
+    const size_t stride = CustomData_sizeof(*bke::attr_type_to_custom_data_type(attribute.data_type()));
+    if (a.size == b.size &&
+        (a.size == 0 || (a.data && b.data && std::memcmp(a.data, b.data, a.size * stride) == 0)))
+    {
+      attribute.assign_data(bke::Attribute::DataVariant(other->data()));
+      mask |= bit;
+    }
+  }
+
+  if (mesh.face_offset_indices) {
+    if (!reference) {
+      mask |= FaceOffsets;
+    }
+    else if (reference->shared_topology_mask & FaceOffsets) {
+      const Mesh &other = *reference->mesh;
+      const Span<int> offsets = mesh.face_offsets();
+      const Span<int> other_offsets = other.face_offsets();
+      if (std::equal(offsets.begin(), offsets.end(), other_offsets.begin(), other_offsets.end())) {
+        implicit_sharing::free_shared_data(&mesh.face_offset_indices,
+                                           &mesh.runtime->face_offsets_sharing_info);
+        implicit_sharing::copy_shared_pointer(other.face_offset_indices,
+                                             other.runtime->face_offsets_sharing_info,
+                                             &mesh.face_offset_indices,
+                                             &mesh.runtime->face_offsets_sharing_info);
+        mask |= FaceOffsets;
+      }
+    }
+  }
+  return mask;
+}
+
+
 static void um_arraystore_compact(UndoMesh *um, const UndoMesh *um_ref)
 {
   Mesh *mesh = um->mesh;
+
+  /* Keep the connectivity arrays in their immutable, implicitly shared mesh storage. A
+   * matching step can share them without packing and unpacking the same array-store data. */
+  um->shared_topology_mask = editmesh_undo_reuse_enabled() ? keep_live_topology(*mesh, um_ref) : 0;
 
   /* Compacting can be time consuming, run in parallel.
    *
@@ -558,31 +661,35 @@ static void um_arraystore_compact(UndoMesh *um, const UndoMesh *um_ref)
                                                   attributes.lookup(bke::AttrDomain::Point),
                                                   mesh->verts_num,
                                                   ARRAY_STORE_INDEX_VERT,
-                                                  um_ref ? um_ref->store.vdata : nullptr);
+                                                um_ref ? um_ref->store.vdata : nullptr,
+                                                  um->shared_topology_mask);
       },
       [&]() {
         um->store.edata = um_arraystore_cd_create(&mesh->edge_data,
                                                   attributes.lookup(bke::AttrDomain::Edge),
                                                   mesh->edges_num,
                                                   ARRAY_STORE_INDEX_EDGE,
-                                                  um_ref ? um_ref->store.edata : nullptr);
+                                                um_ref ? um_ref->store.edata : nullptr,
+                                                  um->shared_topology_mask);
       },
       [&]() {
         um->store.ldata = um_arraystore_cd_create(&mesh->corner_data,
                                                   attributes.lookup(bke::AttrDomain::Corner),
                                                   mesh->corners_num,
                                                   ARRAY_STORE_INDEX_LOOP,
-                                                  um_ref ? um_ref->store.ldata : nullptr);
+                                                um_ref ? um_ref->store.ldata : nullptr,
+                                                  um->shared_topology_mask);
       },
       [&]() {
         um->store.pdata = um_arraystore_cd_create(&mesh->face_data,
                                                   attributes.lookup(bke::AttrDomain::Face),
                                                   mesh->faces_num,
                                                   ARRAY_STORE_INDEX_POLY,
-                                                  um_ref ? um_ref->store.pdata : nullptr);
+                                                um_ref ? um_ref->store.pdata : nullptr,
+                                                  um->shared_topology_mask);
       },
       [&]() {
-        if (mesh->face_offset_indices) {
+        if (!(um->shared_topology_mask & FaceOffsets) && mesh->face_offset_indices) {
           const BArrayState *state_reference = um_ref ? um_ref->store.face_offset_indices :
                                                         nullptr;
           const size_t stride = sizeof(*mesh->face_offset_indices);
@@ -657,12 +764,14 @@ static void um_arraystore_expand_clear(UndoMesh *um)
   um_arraystore_cd_clear(&mesh->corner_data);
   um_arraystore_cd_clear(&mesh->face_data);
   for (bke::Attribute &attr : mesh->attribute_storage.wrap()) {
-    if (attr.storage_type() == bke::AttrStorageType::Single) {
+    if (attr.storage_type() == bke::AttrStorageType::Single ||
+        (um->shared_topology_mask & topology_attribute_bit(attr)))
+    {
       continue;
     }
     attr.assign_data(bke::Attribute::ArrayData{});
   }
-  if (mesh->face_offset_indices) {
+  if (!(um->shared_topology_mask & FaceOffsets) && mesh->face_offset_indices) {
     implicit_sharing::free_shared_data(&mesh->face_offset_indices,
                                        &mesh->runtime->face_offsets_sharing_info);
   }
@@ -758,19 +867,23 @@ static void um_arraystore_expand(UndoMesh *um)
   um_arraystore_cd_expand(um->store.vdata,
                           &mesh->vert_data,
                           attributes.lookup(bke::AttrDomain::Point),
-                          mesh->verts_num);
+                          mesh->verts_num,
+                          um->shared_topology_mask);
   um_arraystore_cd_expand(um->store.edata,
                           &mesh->edge_data,
                           attributes.lookup(bke::AttrDomain::Edge),
-                          mesh->edges_num);
+                          mesh->edges_num,
+                          um->shared_topology_mask);
   um_arraystore_cd_expand(um->store.ldata,
                           &mesh->corner_data,
                           attributes.lookup(bke::AttrDomain::Corner),
-                          mesh->corners_num);
+                          mesh->corners_num,
+                          um->shared_topology_mask);
   um_arraystore_cd_expand(um->store.pdata,
                           &mesh->face_data,
                           attributes.lookup(bke::AttrDomain::Face),
-                          mesh->faces_num);
+                          mesh->faces_num,
+                          um->shared_topology_mask);
 
   if (um->store.keyblocks) {
     const size_t stride = mesh->key->elemsize;
