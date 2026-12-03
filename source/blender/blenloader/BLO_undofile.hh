@@ -116,6 +116,12 @@ void BLO_memfile_clear_future(MemFile *memfile);
 
 Main *BLO_memfile_main_get(MemFile *memfile, Main *bmain, Scene **r_scene);
 
+/** Advance a MemFileReader without copying bytes, reporting payload chunk identity. */
+bool BLO_memfile_skip_and_check_identical(FileReader *reader, size_t len, bool *r_is_identical);
+
+/** Read a deferred payload without moving the sequential memfile reader. */
+int64_t BLO_memfile_read_at(FileReader *reader, off64_t offset, void *buffer, size_t size);
+
 FileReader *BLO_memfile_new_filereader(MemFile *memfile, int undo_direction);
 
 }  // namespace blender

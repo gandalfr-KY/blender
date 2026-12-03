@@ -22,7 +22,6 @@
 
 #include "BKE_blender_undo.hh"
 #include "BKE_context.hh"
-#include "BKE_lib_query.hh"
 #include "BKE_main.hh"
 #include "BKE_node.hh"
 #include "BKE_preview_image.hh"
@@ -93,49 +92,6 @@ static bool memfile_undosys_step_encode(bContext * /*C*/, Main *bmain, UndoStep 
   bmain->use_memfile_full_barrier = false;
 
   return true;
-}
-
-static int memfile_undosys_step_id_reused_cb(LibraryIDLinkCallbackData *cb_data)
-{
-  ID *self_id = cb_data->self_id;
-  ID *owner_id = cb_data->owner_id;
-  ID **id_pointer = cb_data->id_pointer;
-  /* Embedded IDs do not get tagged with #ID_TAG_UNDO_OLD_ID_REUSED_UNCHANGED currently (could be,
-   * but would add extra processing, and by definition they always share that state with their
-   * owner, as they are stored as 'regular data' in blend-files, not as independent IDs).
-   *
-   * NOTE: It seems that local IDs using embedded ones are never 'reused unchanged', this was
-   * never caught before. However, if using `self_id` here, this assert gets triggered with
-   * upcoming packed data. Probably because while packed data remains unchanged, it is handled like
-   * regular local data by undo code, and like regular linked data. */
-  BLI_assert((owner_id->tag & ID_TAG_UNDO_OLD_ID_REUSED_UNCHANGED) != 0);
-  UNUSED_VARS_NDEBUG(owner_id);
-
-  ID *id = *id_pointer;
-  if (id != nullptr && !ID_IS_LINKED(id) && (id->tag & ID_TAG_UNDO_OLD_ID_REUSED_UNCHANGED) == 0) {
-    bool do_stop_iter = true;
-    if (GS(self_id->name) == ID_OB) {
-      Object *ob_self = id_cast<Object *>(self_id);
-      if (ob_self->type == OB_ARMATURE) {
-        if (ob_self->data == id) {
-          BLI_assert(GS(id->name) == ID_AR);
-          if (ob_self->pose != nullptr) {
-            /* We have a changed/re-read armature used by an unchanged armature object: our beloved
-             * Bone pointers from the object's pose need their usual special treatment. */
-            ob_self->pose->flag |= POSE_RECALC;
-          }
-        }
-        else {
-          /* Cannot stop iteration until we checked ob_self->data pointer... */
-          do_stop_iter = false;
-        }
-      }
-    }
-
-    return do_stop_iter ? IDWALK_RET_STOP_ITER : IDWALK_RET_NOP;
-  }
-
-  return IDWALK_RET_NOP;
 }
 
 static void memfile_undosys_step_decode(
@@ -219,8 +175,18 @@ static void memfile_undosys_step_decode(
     ID *id = nullptr;
     FOREACH_MAIN_ID_BEGIN (bmain, id) {
       if (id->tag & ID_TAG_UNDO_OLD_ID_REUSED_UNCHANGED) {
-        BKE_library_foreach_ID_link(
-            bmain, id, memfile_undosys_step_id_reused_cb, nullptr, IDWALK_READONLY);
+        if (GS(id->name) == ID_OB) {
+          Object *ob = id_cast<Object *>(id);
+          if (ob->type == OB_ARMATURE && ob->pose != nullptr) {
+            const ID *data = static_cast<const ID *>(ob->data);
+            if (data != nullptr && !ID_IS_LINKED(data) &&
+                (data->tag & ID_TAG_UNDO_OLD_ID_REUSED_UNCHANGED) == 0)
+            {
+              BLI_assert(GS(data->name) == ID_AR);
+              ob->pose->flag |= POSE_RECALC;
+            }
+          }
+        }
       }
 
       if (GS(id->name) == ID_SCE) {

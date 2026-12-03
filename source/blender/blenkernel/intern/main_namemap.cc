@@ -6,6 +6,9 @@
  * \ingroup bke
  */
 
+#include <cstring>
+#include <type_traits>
+
 #include "BKE_idtype.hh"
 #include "BKE_lib_id.hh"
 #include "BKE_library.hh"
@@ -21,6 +24,7 @@
 #include "BLI_string.h"
 #include "BLI_string_utf8.h"
 #include "BLI_string_utils.hh"
+
 
 #include "DNA_ID.h"
 
@@ -632,8 +636,8 @@ void BKE_main_namemap_remove_id(Main &bmain, ID &id)
   }
 }
 
-struct Uniqueness_Key {
-  std::string name;
+template<typename Name> struct Uniqueness_Key {
+  Name name;
   Library *lib;
   uint64_t hash() const
   {
@@ -645,9 +649,21 @@ struct Uniqueness_Key {
   }
 };
 
+template<bool use_name_views>
 static bool main_namemap_validate_and_fix(Main &bmain, const bool do_fix)
 {
-  Set<Uniqueness_Key> id_names_libs;
+  using Name = std::conditional_t<use_name_views, StringRef, std::string>;
+  using Key = Uniqueness_Key<Name>;
+  Set<Key> id_names_libs;
+  if constexpr (use_name_views) {
+    int64_t id_count = 0;
+    ListBaseT<ID> *lb;
+    FOREACH_MAIN_LISTBASE_BEGIN (&bmain, lb) {
+      id_count += BLI_listbase_count(lb);
+    }
+    FOREACH_MAIN_LISTBASE_END;
+    id_names_libs.reserve(id_count);
+  }
   Set<ID *> id_validated;
   bool is_valid = true;
   ListBaseT<ID> *lb_iter;
@@ -658,8 +674,11 @@ static bool main_namemap_validate_and_fix(Main &bmain, const bool do_fix)
         continue;
       }
 
-      Uniqueness_Key key = {id_iter.name, id_iter.lib};
+      Key key = {id_iter.name, id_iter.lib};
       if (!id_names_libs.add(key)) {
+        if constexpr (use_name_views) {
+          return false;
+        }
         is_valid = false;
         if (do_fix) {
           CLOG_WARN(&LOG,
@@ -704,8 +723,11 @@ static bool main_namemap_validate_and_fix(Main &bmain, const bool do_fix)
       UniqueName_TypeMap &type_map = name_map->find_by_type(GS(id_iter.name));
 
       /* Remove full name from the set. */
-      const std::string id_name = BKE_id_name(id_iter);
-      if (!type_map.full_names.contains(id_name)) {
+      const Name id_name = BKE_id_name(id_iter);
+      if (!type_map.full_names.contains_as(id_name)) {
+        if constexpr (use_name_views) {
+          return false;
+        }
         is_valid = false;
         if (do_fix) {
           CLOG_WARN(
@@ -738,23 +760,39 @@ static bool main_namemap_validate_and_fix(Main &bmain, const bool do_fix)
       {
         UniqueName_TypeMap &type_map = name_map->find_by_type(idcode);
         for (const std::string &id_name : type_map.full_names.keys()) {
-          Uniqueness_Key key = {
-              fmt::format("{}{}", StringRef{reinterpret_cast<char *>(&idcode), 2}, id_name), lib};
-          if (!id_names_libs.contains(key)) {
-            is_valid = false;
-            if (do_fix) {
-              CLOG_WARN(&LOG,
-                        "ID name '%s' (from library '%s') is listed in the namemap, but does not "
-                        "exists in current Main",
-                        key.name.c_str(),
-                        lib != nullptr ? lib->filepath : "<None>");
+          const StringRef type_prefix{reinterpret_cast<char *>(&idcode), 2};
+          if constexpr (use_name_views) {
+            char full_name[sizeof(ID::name)];
+            const size_t full_name_size = 2 + id_name.size();
+            if (full_name_size >= sizeof(full_name)) {
+              return false;
             }
-            else {
-              CLOG_ERROR(&LOG,
-                         "ID name '%s' (from library '%s') is listed in the namemap, but does not "
-                         "exists in current Main",
-                         key.name.c_str(),
-                         lib != nullptr ? lib->filepath : "<None>");
+            memcpy(full_name, type_prefix.data(), 2);
+            memcpy(full_name + 2, id_name.data(), id_name.size());
+            if (!id_names_libs.contains(Key{StringRef(full_name, full_name_size), lib})) {
+              return false;
+            }
+          }
+          else {
+            const Key key = {fmt::format("{}{}", type_prefix, id_name), lib};
+            if (!id_names_libs.contains(key)) {
+              is_valid = false;
+              if (do_fix) {
+                CLOG_WARN(
+                    &LOG,
+                    "ID name '%s' (from library '%s') is listed in the namemap, but does not "
+                    "exists in current Main",
+                    key.name.c_str(),
+                    lib != nullptr ? lib->filepath : "<None>");
+              }
+              else {
+                CLOG_ERROR(
+                    &LOG,
+                    "ID name '%s' (from library '%s') is listed in the namemap, but does not "
+                    "exists in current Main",
+                    key.name.c_str(),
+                    lib != nullptr ? lib->filepath : "<None>");
+              }
             }
           }
         }
@@ -777,14 +815,19 @@ static bool main_namemap_validate_and_fix(Main &bmain, const bool do_fix)
 
 bool BKE_main_namemap_validate_and_fix(Main &bmain)
 {
-  const bool is_valid = main_namemap_validate_and_fix(bmain, true);
-  BLI_assert(main_namemap_validate_and_fix(bmain, false));
+  /* Views into ID names are stable during validation. Repairs can rename and reorder IDs,
+   * so fall back to owning keys for that pass. */
+  if (main_namemap_validate_and_fix<true>(bmain, false)) {
+    return true;
+  }
+  const bool is_valid = main_namemap_validate_and_fix<false>(bmain, true);
+  BLI_assert(main_namemap_validate_and_fix<false>(bmain, false));
   return is_valid;
 }
 
 bool BKE_main_namemap_validate(Main &bmain)
 {
-  return main_namemap_validate_and_fix(bmain, false);
+  return main_namemap_validate_and_fix<false>(bmain, false);
 }
 
 }  // namespace blender

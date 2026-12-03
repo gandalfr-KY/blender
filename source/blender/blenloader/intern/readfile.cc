@@ -53,6 +53,7 @@
 #include "MEM_guardedalloc.h"
 #include "MEM_safe_multiply.h"
 
+#include "BLI_array.hh"
 #include "BLI_endian_defines.h"
 #include "BLI_fileops.h"
 #include "BLI_ghash.h"
@@ -620,18 +621,18 @@ static BHeadN *get_bhead(FileData *fd)
         new_bhead = MEM_new_uninitialized<BHeadN>("new_bhead");
         if (new_bhead) {
           new_bhead->next = new_bhead->prev = nullptr;
-          new_bhead->file_offset = fd->file->offset;
+          new_bhead->file_offset = fd->file->offset; /* Start of payload, after the header. */
           new_bhead->has_data = false;
           new_bhead->is_memchunk_identical = false;
           new_bhead->bhead = *bhead;
-          const off64_t seek_new = fd->file->seek(fd->file, bhead->len, SEEK_CUR);
-          if (UNLIKELY(seek_new == -1)) {
+          const bool skipped = (fd->flags & FD_FLAGS_IS_MEMFILE) ?
+                                   BLO_memfile_skip_and_check_identical(
+                                       fd->file, bhead->len, &new_bhead->is_memchunk_identical) :
+                                   fd->file->seek(fd->file, bhead->len, SEEK_CUR) != -1;
+          if (UNLIKELY(!skipped)) {
             fd->is_eof = true;
             MEM_delete(new_bhead);
             new_bhead = nullptr;
-          }
-          else {
-            BLI_assert(fd->file->offset == seek_new);
           }
         }
         else {
@@ -742,6 +743,10 @@ static bool blo_bhead_read_data(FileData *fd, BHead *thisblock, void *buf)
   bool success = true;
   BHeadN *new_bhead = BHEADN_FROM_BHEAD(thisblock);
   BLI_assert(new_bhead->has_data == false && new_bhead->file_offset != 0);
+  if (fd->flags & FD_FLAGS_IS_MEMFILE) {
+    return BLO_memfile_read_at(fd->file, new_bhead->file_offset, buf, new_bhead->bhead.len) ==
+           new_bhead->bhead.len;
+  }
   off64_t offset_backup = fd->file->offset;
   if (UNLIKELY(fd->file->seek(fd->file, new_bhead->file_offset, SEEK_SET) == -1)) {
     success = false;
@@ -751,12 +756,6 @@ static bool blo_bhead_read_data(FileData *fd, BHead *thisblock, void *buf)
                  new_bhead->bhead.len))
     {
       success = false;
-    }
-    else {
-      if (fd->flags & FD_FLAGS_IS_MEMFILE) {
-        new_bhead->is_memchunk_identical =
-            (reinterpret_cast<UndoReader *>(fd->file))->memchunk_identical;
-      }
     }
   }
   if (fd->file->seek(fd->file, offset_backup, SEEK_SET) == -1) {
@@ -788,6 +787,9 @@ static BHead *blo_bhead_read_full(FileData *fd, BHead *thisblock)
  */
 template<typename T> static const T *blo_bhead_data_at(const BHead *bhead, const int offset)
 {
+#ifdef USE_BHEAD_READ_ON_DEMAND
+  BLI_assert(BHEADN_FROM_BHEAD(bhead)->has_data);
+#endif
   if (offset < 0 || int64_t(offset) + int64_t(sizeof(T)) > bhead->len) [[unlikely]] {
     return nullptr;
   }
@@ -884,6 +886,60 @@ static void read_blender_header(FileData *fd)
   fd->blender_header = header;
 }
 
+/* Member offsets used by the ID and library header accessors. */
+struct FileDNAOffsets {
+  int id_name_offset;
+  int id_asset_data_offset;
+  int id_flag_offset;
+  int id_deep_hash_offset;
+  int library_filepath_offset;
+  int library_flag_offset;
+
+  explicit FileDNAOffsets(const SDNA *sdna)
+      : id_name_offset(DNA_struct_member_offset_by_name_with_alias(sdna, "ID", "char", "name[]")),
+        id_asset_data_offset(DNA_struct_member_offset_by_name_with_alias(
+            sdna, "ID", "AssetMetaData", "*asset_data")),
+        id_flag_offset(DNA_struct_member_offset_by_name_with_alias(sdna, "ID", "short", "flag")),
+        id_deep_hash_offset(
+            DNA_struct_member_offset_by_name_with_alias(sdna, "ID", "IDHash", "deep_hash")),
+        library_filepath_offset(
+            DNA_struct_member_offset_by_name_with_alias(sdna, "Library", "char", "filepath[]")),
+        library_flag_offset(
+            DNA_struct_member_offset_by_name_with_alias(sdna, "Library", "ushort", "flag"))
+  {
+    BLI_assert(id_name_offset != -1);
+  }
+
+  void apply(FileData &fd) const
+  {
+    fd.id_name_offset = id_name_offset;
+    fd.id_asset_data_offset = id_asset_data_offset;
+    fd.id_flag_offset = id_flag_offset;
+    fd.id_deep_hash_offset = id_deep_hash_offset;
+    fd.library_filepath_offset = library_filepath_offset;
+    fd.library_flag_offset = library_flag_offset;
+  }
+};
+
+static void read_memfile_dna(FileData &fd)
+{
+  struct MemFileDNA {
+    FileDNAOffsets offsets;
+    Array<char, 0, RawAllocator> compflags;
+
+    explicit MemFileDNA(const SDNA *sdna)
+        : offsets(sdna), compflags(sdna->structs_num, SDNA_CMP_EQUAL)
+    {
+    }
+  };
+  static const MemFileDNA dna(fd.memsdna);
+  /* Memfiles are written with the running process's DNA. Both pointers are borrowed. */
+  fd.filesdna = const_cast<SDNA *>(fd.memsdna);
+  fd.compflags = dna.compflags.data();
+  dna.offsets.apply(fd);
+  fd.filesubversion = BLENDER_FILE_SUBVERSION;
+}
+
 /**
  * \return Success if the file is read correctly, else set \a r_error_message.
  */
@@ -923,21 +979,7 @@ static bool read_file_dna(FileData *fd, const char **r_error_message)
         fd->compflags = DNA_struct_get_compareflags(fd->filesdna, fd->memsdna);
         fd->reconstruct_info = DNA_reconstruct_info_create(
             fd->filesdna, fd->memsdna, fd->compflags);
-        /* used to retrieve ID names from (bhead+1) */
-        fd->id_name_offset = DNA_struct_member_offset_by_name_with_alias(
-            fd->filesdna, "ID", "char", "name[]");
-        BLI_assert(fd->id_name_offset != -1);
-        fd->id_asset_data_offset = DNA_struct_member_offset_by_name_with_alias(
-            fd->filesdna, "ID", "AssetMetaData", "*asset_data");
-        fd->id_flag_offset = DNA_struct_member_offset_by_name_with_alias(
-            fd->filesdna, "ID", "short", "flag");
-        fd->id_deep_hash_offset = DNA_struct_member_offset_by_name_with_alias(
-            fd->filesdna, "ID", "IDHash", "deep_hash");
-
-        fd->library_filepath_offset = DNA_struct_member_offset_by_name_with_alias(
-            fd->filesdna, "Library", "char", "filepath[]");
-        fd->library_flag_offset = DNA_struct_member_offset_by_name_with_alias(
-            fd->filesdna, "Library", "ushort", "flag");
+        FileDNAOffsets(fd->filesdna).apply(*fd);
 
         fd->filesubversion = subversion;
 
@@ -1249,7 +1291,10 @@ static FileData *blo_decode_and_check(FileData *fd, ReportList *reports)
   }
   else if (fd->flags & FD_FLAGS_FILE_OK) {
     const char *error_message = nullptr;
-    if (read_file_dna(fd, &error_message) == false) {
+    if (fd->flags & FD_FLAGS_IS_MEMFILE) {
+      read_memfile_dna(*fd);
+    }
+    else if (read_file_dna(fd, &error_message) == false) {
       BKE_reportf(
           reports, RPT_ERROR, "Failed to read blend file '%s': %s", fd->relabase, error_message);
       blo_filedata_free(fd);
@@ -1400,11 +1445,13 @@ void blo_filedata_free(FileData *fd)
 #endif
   fd->file->close(fd->file);
 
-  if (fd->filesdna) {
-    DNA_sdna_free(fd->filesdna);
-  }
-  if (fd->compflags) {
-    MEM_delete(fd->compflags);
+  if (fd->filesdna != fd->memsdna) {
+    if (fd->filesdna) {
+      DNA_sdna_free(fd->filesdna);
+    }
+    if (fd->compflags) {
+      MEM_delete(fd->compflags);
+    }
   }
   if (fd->reconstruct_info) {
     DNA_reconstruct_info_free(fd->reconstruct_info);
@@ -2015,6 +2062,9 @@ static const void *peek_struct_undo(FileData *fd, BHead *bhead)
 {
   BLI_assert(fd->flags & FD_FLAGS_IS_MEMFILE);
   UNUSED_VARS_NDEBUG(fd);
+#ifdef USE_BHEAD_READ_ON_DEMAND
+  BLI_assert(BHEADN_FROM_BHEAD(bhead)->has_data);
+#endif
   return (bhead->len) ? static_cast<const void *>(bhead + 1) : nullptr;
 }
 
@@ -2956,6 +3006,11 @@ static void read_undo_tag_all_noundo_ids(FileData *fd)
   BLI_assert(old_bmain != nullptr);
   BLI_assert(old_bmain->curlib == nullptr);
   BLI_assert(old_bmain->split_mains);
+
+  /* Only linked library restore consumes the dependency tags. */
+  if (old_bmain->split_mains->size() <= 1) {
+    return;
+  }
 
   /* First find all 'no undo' IDs themselves. */
   std::deque<ID *> no_undo_ids;

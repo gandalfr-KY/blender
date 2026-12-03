@@ -6,8 +6,8 @@
  * \ingroup blenloader
  */
 
+#include <algorithm>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 
@@ -193,15 +193,55 @@ struct MemFileReader : UndoReader {
   size_t position;
   size_t chunk_start;
   MemFileChunk *chunk;
+  MemFileChunk *payload_chunk;
+  size_t payload_chunk_start;
 };
+
+static off64_t undo_seek(FileReader *reader, off64_t offset, int whence)
+{
+  auto *undo = static_cast<MemFileReader *>(reinterpret_cast<UndoReader *>(reader));
+  if (whence == SEEK_CUR) {
+    if (offset < -reader->offset || offset > INT64_MAX - reader->offset) {
+      return -1;
+    }
+    offset += reader->offset;
+  }
+  else if (whence != SEEK_SET || offset < 0) {
+    return -1;
+  }
+  if (uint64_t(offset) > SIZE_MAX) {
+    return -1;
+  }
+
+  MemFileChunk *const previous_chunk = undo->chunk;
+  const size_t previous_chunk_start = undo->chunk_start;
+  /* Keep the last chunk as the cursor at EOF so a later backward seek can use prev. */
+  if (undo->chunk == nullptr) {
+    undo->chunk = static_cast<MemFileChunk *>(undo->memfile->chunks.first);
+    undo->chunk_start = 0;
+  }
+  const size_t target = size_t(offset);
+  while (target < undo->chunk_start) {
+    undo->chunk = static_cast<MemFileChunk *>(undo->chunk->prev);
+    undo->chunk_start -= undo->chunk->size;
+  }
+  while (undo->chunk && target - undo->chunk_start >= undo->chunk->size && undo->chunk->next) {
+    undo->chunk_start += undo->chunk->size;
+    undo->chunk = static_cast<MemFileChunk *>(undo->chunk->next);
+  }
+  if (target - undo->chunk_start > (undo->chunk ? undo->chunk->size : 0)) {
+    undo->chunk = previous_chunk;
+    undo->chunk_start = previous_chunk_start;
+    return -1;
+  }
+  undo->position = target;
+  reader->offset = offset;
+  return offset;
+}
 
 static int64_t undo_read(FileReader *reader, void *buffer, size_t size)
 {
   auto *undo = static_cast<MemFileReader *>(reinterpret_cast<UndoReader *>(reader));
-  static const bool enabled = []() {
-    const char *env = std::getenv("BLENDER_VRCHAT_OPT_MEMFILE_CHUNK_FAST");
-    return !(env && std::strcmp(env, "0") == 0);
-  }();
   size_t &seek = undo->position;
   size_t &offset = undo->chunk_start;
   MemFileChunk *&chunk = undo->chunk;
@@ -215,7 +255,7 @@ static int64_t undo_read(FileReader *reader, void *buffer, size_t size)
 
   if (seek != size_t(undo->reader.offset)) {
     const size_t target = size_t(reader->offset);
-    if (!enabled || seek == SIZE_MAX || target < offset) {
+    if (seek == SIZE_MAX || target < offset) {
       chunk = static_cast<MemFileChunk *>(undo->memfile->chunks.first);
       offset = 0;
     }
@@ -233,6 +273,9 @@ static int64_t undo_read(FileReader *reader, void *buffer, size_t size)
     do {
       /* First check if it's on the end if current chunk. */
       if (seek - offset == chunk->size) {
+        if (reader->seek == undo_seek && chunk->next == nullptr) {
+          return int64_t(totread);
+        }
         offset += chunk->size;
         chunk = static_cast<MemFileChunk *>(chunk->next);
       }
@@ -253,7 +296,9 @@ static int64_t undo_read(FileReader *reader, void *buffer, size_t size)
         readsize = chunk->size - chunkoffset;
       }
 
-      memcpy(POINTER_OFFSET(buffer, totread), chunk->buf + chunkoffset, readsize);
+      if (buffer != nullptr) {
+        memcpy(POINTER_OFFSET(buffer, totread), chunk->buf + chunkoffset, readsize);
+      }
       totread += readsize;
       undo->reader.offset += off64_t(readsize);
       seek += readsize;
@@ -272,6 +317,55 @@ static int64_t undo_read(FileReader *reader, void *buffer, size_t size)
   return 0;
 }
 
+bool BLO_memfile_skip_and_check_identical(FileReader *reader, size_t len, bool *r_is_identical)
+{
+  BLI_assert(reader->seek == undo_seek);
+  const int64_t skipped = undo_read(reader, nullptr, len);
+  *r_is_identical = reinterpret_cast<UndoReader *>(reader)->memchunk_identical;
+  return skipped == int64_t(len);
+}
+
+int64_t BLO_memfile_read_at(FileReader *reader, off64_t offset, void *buffer, size_t size)
+{
+  if (offset < 0 || uint64_t(offset) > SIZE_MAX || size > INT64_MAX) {
+    return -1;
+  }
+  if (size == 0) {
+    return 0;
+  }
+
+  auto *undo = static_cast<MemFileReader *>(reinterpret_cast<UndoReader *>(reader));
+  MemFileChunk *&chunk = undo->payload_chunk;
+  size_t &chunk_start = undo->payload_chunk_start;
+  if (chunk == nullptr) {
+    chunk = static_cast<MemFileChunk *>(undo->memfile->chunks.first);
+  }
+
+  const size_t target = size_t(offset);
+  while (target < chunk_start) {
+    chunk = static_cast<MemFileChunk *>(chunk->prev);
+    chunk_start -= chunk->size;
+  }
+
+  size_t bytes_read = 0;
+  size_t chunk_offset = target - chunk_start;
+  while (chunk && bytes_read < size) {
+    if (chunk_offset < chunk->size) {
+      const size_t bytes_to_copy = std::min(size - bytes_read, chunk->size - chunk_offset);
+      memcpy(POINTER_OFFSET(buffer, bytes_read), chunk->buf + chunk_offset, bytes_to_copy);
+      bytes_read += bytes_to_copy;
+      chunk_offset += bytes_to_copy;
+    }
+    if (bytes_read == size || chunk->next == nullptr) {
+      break;
+    }
+    chunk_offset -= chunk->size;
+    chunk_start += chunk->size;
+    chunk = static_cast<MemFileChunk *>(chunk->next);
+  }
+  return int64_t(bytes_read);
+}
+
 static void undo_close(FileReader *reader)
 {
   MEM_delete(static_cast<MemFileReader *>(reinterpret_cast<UndoReader *>(reader)));
@@ -286,7 +380,7 @@ FileReader *BLO_memfile_new_filereader(MemFile *memfile, int undo_direction)
   undo->position = SIZE_MAX;
 
   undo->reader.read = undo_read;
-  undo->reader.seek = nullptr;
+  undo->reader.seek = undo_seek;
   undo->reader.close = undo_close;
 
   return &undo->reader;
