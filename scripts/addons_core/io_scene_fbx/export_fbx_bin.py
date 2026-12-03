@@ -80,7 +80,7 @@ from .fbx_utils import (
     # Animation.
     AnimationCurveNodeWrapper,
     # Objects.
-    DupliIndex, ObjectWrapper, fbx_export_fast_enabled, fbx_name_class, ensure_object_not_in_edit_mode,
+    DupliIndex, ObjectWrapper, fbx_name_class, ensure_object_not_in_edit_mode,
     # Top level.
     FBXExportSettingsMedia, FBXExportSettings, FBXExportData,
 )
@@ -2264,7 +2264,7 @@ def fbx_animations_do(scene_data, ref_id, f_start, f_end, start_zero, objects=No
 
     if objects is not None:
         # Add bones and duplis!
-        dupli_index = DupliIndex() if fbx_export_fast_enabled() else None
+        dupli_index = DupliIndex()
         try:
             for ob_obj in tuple(objects):
                 if not ob_obj.is_object:
@@ -2276,8 +2276,7 @@ def fbx_animations_do(scene_data, ref_id, f_start, f_end, start_zero, objects=No
                         objects.add(dp_obj)
         finally:
             # Frame changes below invalidate the snapshot.
-            if dupli_index is not None:
-                dupli_index.clear()
+            dupli_index.clear()
     else:
         objects = scene_data.objects
 
@@ -2632,7 +2631,7 @@ def fbx_animations(scene_data):
     return animations, animated, frame_start, frame_end
 
 
-def fbx_data_from_scene(scene, depsgraph, settings, dupli_index=None):
+def fbx_data_from_scene(scene, depsgraph, settings, dupli_index):
     """
     Do some pre-processing over scene's data...
     """
@@ -2746,8 +2745,7 @@ def fbx_data_from_scene(scene, depsgraph, settings, dupli_index=None):
         if do_evaluate:
             # If modifiers has been altered need to update dependency graph.
             if backup_pose_positions or tmp_mods:
-                if dupli_index is not None:
-                    dupli_index.clear()
+                dupli_index.clear()
                 depsgraph.update()
             ob_to_convert = ob.evaluated_get(depsgraph)
             # NOTE: The dependency graph might be re-evaluating multiple times, which could
@@ -2803,8 +2801,7 @@ def fbx_data_from_scene(scene, depsgraph, settings, dupli_index=None):
             mod.show_render = show_render
             mod.show_viewport = show_viewport
         if backup_pose_positions or tmp_mods:
-            if dupli_index is not None:
-                dupli_index.clear()
+            dupli_index.clear()
             depsgraph.update()
 
         # In case "real" source object of that dupli did not yet still existed in data_meshes, create it now!
@@ -2961,8 +2958,7 @@ def fbx_data_from_scene(scene, depsgraph, settings, dupli_index=None):
     frame_start = scene.frame_start
     frame_end = scene.frame_end
     if settings.bake_anim:
-        if dupli_index is not None:
-            dupli_index.clear()
+        dupli_index.clear()
         # From objects & bones only for a start.
         # Kind of hack, we need a temp scene_data for object's space handling to bake animations...
         tmp_scdata = FBXExportData(
@@ -3211,17 +3207,9 @@ def fbx_scene_data_cleanup(scene_data):
     Some final cleanup...
     """
     # Delete temp meshes.
-    if fbx_export_fast_enabled():
-        temp_meshes = {me_key: me for me_key, me, free in scene_data.data_meshes.values() if free}
-        if temp_meshes:
-            bpy.data.batch_remove(ids=tuple(temp_meshes.values()))
-        return
-
-    done_meshes = set()
-    for me_key, me, free in scene_data.data_meshes.values():
-        if free and me_key not in done_meshes:
-            bpy.data.meshes.remove(me)
-            done_meshes.add(me_key)
+    temp_meshes = {me_key: me for me_key, me, free in scene_data.data_meshes.values() if free}
+    if temp_meshes:
+        bpy.data.batch_remove(ids=tuple(temp_meshes.values()))
 
 
 # ##### Top-level FBX elements generators. #####
@@ -3404,7 +3392,7 @@ def fbx_definitions_elements(root, scene_data):
     fbx_templates_generate(definitions, scene_data.templates)
 
 
-def fbx_objects_elements(root, scene_data, dupli_index=None):
+def fbx_objects_elements(root, scene_data, dupli_index):
     """
     Data (objects, geometry, material, textures, armatures, etc.).
     """
@@ -3431,8 +3419,9 @@ def fbx_objects_elements(root, scene_data, dupli_index=None):
                  % len({me_key for me_key, _me, _free in scene_data.data_meshes.values()}))
 
     done_meshes = set()
-    for me_obj in scene_data.data_meshes:
-        fbx_data_mesh_elements(objects, me_obj, scene_data, done_meshes)
+    for me_obj, (me_key, _mesh, _free) in scene_data.data_meshes.items():
+        if me_key not in done_meshes:
+            fbx_data_mesh_elements(objects, me_obj, scene_data, done_meshes)
     del done_meshes
 
     perfmon.step("FBX export fetch objects (%d)..." % len(scene_data.objects))
@@ -3618,7 +3607,7 @@ def save_single(operator, scene, depsgraph, filepath="",
     print('\nFBX export starting... %r' % filepath)
     start_time = time.time()
 
-    dupli_index = DupliIndex() if fbx_export_fast_enabled() else None
+    dupli_index = DupliIndex()
     try:
         scene_data = fbx_data_from_scene(scene, depsgraph, settings, dupli_index)
         try:
@@ -3635,8 +3624,7 @@ def save_single(operator, scene, depsgraph, filepath="",
         finally:
             fbx_scene_data_cleanup(scene_data)
     finally:
-        if dupli_index is not None:
-            dupli_index.clear()
+        dupli_index.clear()
         ObjectWrapper.cache_clear()
 
     # And we are done, all multithreaded tasks are complete, and we can write the whole thing to file!

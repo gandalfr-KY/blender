@@ -9,16 +9,13 @@ except:
     import data_types
     from fbx_utils_threading import MultiThreadedTaskConsumer
 
-from struct import pack
+from struct import Struct, pack
+from functools import lru_cache
 from contextlib import contextmanager
 import array
 import numpy as np
 import zlib
 
-_BLOCK_SENTINEL_LENGTH = ...
-_BLOCK_SENTINEL_DATA = ...
-_ELEM_META_FORMAT = ...
-_ELEM_META_SIZE = ...
 _IS_BIG_ENDIAN = (__import__("sys").byteorder != 'little')
 _HEAD_MAGIC = b'Kaydara FBX Binary\x20\x20\x00\x1a\x00'
 
@@ -32,6 +29,17 @@ _FOOT_ID = b'\xfa\xbc\xab\x09\xd0\xc8\xd4\x66\xb1\x76\xfb\x83\x1c\xf7\x26\x7e'
 
 # Awful exceptions: those "classes" of elements seem to need block sentinel even when having no children and some props.
 _ELEMS_ID_ALWAYS_BLOCK_SENTINEL = {b"AnimationStack", b"AnimationLayer"}
+
+
+_PACK_INT32 = Struct('<i').pack
+_PACK_INT64 = Struct('<q').pack
+_PACK_FLOAT64 = Struct('<d').pack
+_BYTE_TAGS = tuple(bytes((i,)) for i in range(256))
+
+
+@lru_cache(maxsize=4096)
+def _encode_short_string(data):
+    return pack('<I', len(data)) + data
 
 
 class FBXElem:
@@ -67,7 +75,7 @@ class FBXElem:
         Writing to a file is temporarily disabled as a safeguard."""
         # __enter__()
         orig_func = cls._add_compressed_array_helper
-        orig_write = cls._write
+        orig_write_buffer = cls._write_buffer
 
         def insert_compressed_array(props, insert_at, data, length):
             # zlib.compress releases the GIL, so can be multithreaded.
@@ -89,12 +97,12 @@ class FBXElem:
                     # `insert_at`.
                     wrapped_func(self.props, insert_at, data, length)
 
-                # As an extra safeguard, temporarily replace the `_write` function to raise an error if called.
+                # As an extra safeguard, temporarily replace the `_write_buffer` function to raise an error if called.
                 def temp_write(*_args, **_kwargs):
                     raise RuntimeError("Writing is not allowed until multithreaded array compression has been disabled")
 
                 cls._add_compressed_array_helper = _add_compressed_array_helper_multi
-                cls._write = temp_write
+                cls._write_buffer = temp_write
 
                 # Return control back to the caller of __enter__().
                 yield
@@ -102,7 +110,7 @@ class FBXElem:
                 # __exit__()
                 # Restore the original functions.
                 cls._add_compressed_array_helper = orig_func
-                cls._write = orig_write
+                cls._write_buffer = orig_write_buffer
             # Exiting the MultiThreadedTaskConsumer context manager will wait for all scheduled tasks to complete.
 
     def add_bool(self, data):
@@ -136,14 +144,14 @@ class FBXElem:
 
     def add_int32(self, data):
         assert isinstance(data, int)
-        data = pack('<i', data)
+        data = _PACK_INT32(data)
 
         self.props_type.append(data_types.INT32)
         self.props.append(data)
 
     def add_int64(self, data):
         assert isinstance(data, int)
-        data = pack('<q', data)
+        data = _PACK_INT64(data)
 
         self.props_type.append(data_types.INT64)
         self.props.append(data)
@@ -157,7 +165,7 @@ class FBXElem:
 
     def add_float64(self, data):
         assert isinstance(data, float)
-        data = pack('<d', data)
+        data = _PACK_FLOAT64(data)
 
         self.props_type.append(data_types.FLOAT64)
         self.props.append(data)
@@ -171,7 +179,10 @@ class FBXElem:
 
     def add_string(self, data):
         assert isinstance(data, bytes)
-        data = pack('<I', len(data)) + data
+        if type(data) is bytes and len(data) <= 128:
+            data = _encode_short_string(data)
+        else:
+            data = pack('<I', len(data)) + data
 
         self.props_type.append(data_types.STRING)
         self.props.append(data)
@@ -281,68 +292,31 @@ class FBXElem:
     # -------------------------
     # internal helper functions
 
-    def _calc_offsets(self, offset, is_last):
-        """
-        Call before writing, calculates fixed offsets.
-        """
+    def _write_buffer(self, buffer, append, meta, sentinel, is_last):
         assert self._end_offset == -1
         assert self._props_length == -1
+        start = len(buffer)
+        append(sentinel)  # Reserve space for metadata and the ID length.
+        buffer[start + meta.size] = len(self.id)
+        append(self.id)
+        props_start = len(buffer)
+        for tag, data in zip(self.props_type, self.props, strict=True):
+            append(_BYTE_TAGS[tag])
+            append(data)
+        self._props_length = len(buffer) - props_start
+        self._write_buffer_children(buffer, append, meta, sentinel, is_last)
+        self._end_offset = len(buffer)
+        meta.pack_into(buffer, start, self._end_offset, len(self.props), self._props_length)
 
-        offset += _ELEM_META_SIZE  # `uint[3]` (or `ulonglong[3]`  for FBX 7500 and later).
-        offset += 1 + len(self.id)  # len + idname
-
-        props_length = 0
-        for data in self.props:
-            # 1 byte for the prop type
-            props_length += 1 + len(data)
-        self._props_length = props_length
-        offset += props_length
-
-        offset = self._calc_offsets_children(offset, is_last)
-
-        self._end_offset = offset
-        return offset
-
-    def _calc_offsets_children(self, offset, is_last):
-        if self.elems:
-            elem_last = self.elems[-1]
-            for elem in self.elems:
-                offset = elem._calc_offsets(offset, (elem is elem_last))
-            offset += _BLOCK_SENTINEL_LENGTH
-        elif (not self.props and not is_last) or self.id in _ELEMS_ID_ALWAYS_BLOCK_SENTINEL:
-            offset += _BLOCK_SENTINEL_LENGTH
-
-        return offset
-
-    def _write(self, write, tell, is_last):
-        assert self._end_offset != -1
-        assert self._props_length != -1
-
-        write(pack(_ELEM_META_FORMAT, self._end_offset, len(self.props), self._props_length))
-
-        write(bytes((len(self.id),)))
-        write(self.id)
-
-        for i, data in enumerate(self.props):
-            write(bytes((self.props_type[i],)))
-            write(data)
-
-        self._write_children(write, tell, is_last)
-
-        if tell() != self._end_offset:
-            raise IOError("scope length not reached, "
-                          "something is wrong (%d)" % (self._end_offset - tell()))
-
-    def _write_children(self, write, tell, is_last):
+    def _write_buffer_children(self, buffer, append, meta, sentinel, is_last):
         if self.elems:
             elem_last = self.elems[-1]
             for elem in self.elems:
                 assert elem.id != b''
-                elem._write(write, tell, (elem is elem_last))
-            write(_BLOCK_SENTINEL_DATA)
+                elem._write_buffer(buffer, append, meta, sentinel, elem is elem_last)
+            append(sentinel)
         elif (not self.props and not is_last) or self.id in _ELEMS_ID_ALWAYS_BLOCK_SENTINEL:
-            write(_BLOCK_SENTINEL_DATA)
-
+            append(sentinel)
 
 def _write_timedate_hack(elem_root):
     # perform 2 changes
@@ -378,32 +352,12 @@ def _write_timedate_hack(elem_root):
 # FBX 7500 (aka FBX2016) introduces incompatible changes at binary level:
 #   * The NULL block marking end of nested stuff switches from 13 bytes long to 25 bytes long.
 #   * The FBX element metadata (end_offset, prop_count and prop_length) switch from uint32 to uint64.
-def init_version(fbx_version):
-    global _BLOCK_SENTINEL_LENGTH, _BLOCK_SENTINEL_DATA, _ELEM_META_FORMAT, _ELEM_META_SIZE
-
-    _BLOCK_SENTINEL_LENGTH = ...
-    _BLOCK_SENTINEL_DATA = ...
-    _ELEM_META_FORMAT = ...
-    _ELEM_META_SIZE = ...
-
-    if fbx_version < 7500:
-        _ELEM_META_FORMAT = '<3I'
-        _ELEM_META_SIZE = 12
-    else:
-        _ELEM_META_FORMAT = '<3Q'
-        _ELEM_META_SIZE = 24
-    _BLOCK_SENTINEL_LENGTH = _ELEM_META_SIZE + 1
-    _BLOCK_SENTINEL_DATA = (b'\0' * _BLOCK_SENTINEL_LENGTH)
-
-
 def write(fn, elem_root, version):
     assert elem_root.id == b''
 
     with open(fn, 'wb') as f:
-        write = f.write
-        tell = f.tell
-
-        init_version(version)
+        buffer = bytearray()
+        write = buffer.extend
 
         write(_HEAD_MAGIC)
         write(pack('<I', version))
@@ -412,15 +366,16 @@ def write(fn, elem_root, version):
         # ideally we would _not_ modify this data.
         _write_timedate_hack(elem_root)
 
-        elem_root._calc_offsets_children(tell(), False)
-        elem_root._write_children(write, tell, False)
+        meta = Struct('<3I' if version < 7500 else '<3Q')
+        sentinel = bytes(meta.size + 1)
+        elem_root._write_buffer_children(buffer, write, meta, sentinel, False)
 
         write(_FOOT_ID)
         write(b'\x00' * 4)
 
         # padding for alignment (values between 1 & 16 observed)
         # if already aligned to 16, add a full 16 bytes padding.
-        ofs = tell()
+        ofs = len(buffer)
         pad = ((ofs + 15) & ~15) - ofs
         if pad == 0:
             pad = 16
@@ -432,3 +387,4 @@ def write(fn, elem_root, version):
         # unknown magic (always the same)
         write(b'\0' * 120)
         write(b'\xf8\x5a\x8c\x6a\xde\xf5\xd9\x7e\xec\xe9\x0c\xe3\x75\x8f\x29\x0b')
+        f.write(buffer)

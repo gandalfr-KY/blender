@@ -4,14 +4,12 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 
 import math
-import os
 import time
 
 from collections import namedtuple
 from collections.abc import Iterable
 from itertools import zip_longest, chain
 from dataclasses import dataclass, field
-from functools import cache
 from typing import Callable
 import numpy as np
 
@@ -970,8 +968,8 @@ def get_blender_nodetexture_key(ma, socket_names):
 # ##### Element generators. #####
 
 # Note: elem may be None, in this case the element is not added to any parent.
-def elem_empty(elem, name):
-    sub_elem = encode_bin.FBXElem(name)
+def elem_empty(elem, name, _factory=encode_bin.FBXElem):
+    sub_elem = _factory(name)
     if elem is not None:
         elem.elems.append(sub_elem)
     return sub_elem
@@ -1110,10 +1108,12 @@ FBX_PROPERTIES_DEFINITIONS = {
 
 
 def _elem_props_set(elem, ptype, name, value, flags):
-    p = elem_data_single_string(elem, b"P", name)
-    for t in ptype[:2]:
-        p.add_string(t)
-    p.add_string(flags)
+    p = elem_empty(elem, b"P")
+    add_string = p.add_string
+    add_string(name)
+    add_string(ptype[0])
+    add_string(ptype[1])
+    add_string(flags)
     if len(ptype) == 3:
         getattr(p, ptype[2])(value)
     elif len(ptype) > 3:
@@ -1545,11 +1545,6 @@ class AnimationCurveNodeWrapper:
 # Note it caches its instances, so that you may call several times ObjectWrapper(your_object)
 # with a minimal cost (just re-computing the key).
 
-@cache
-def fbx_export_fast_enabled():
-    return os.environ.get("BLENDER_VRCHAT_OPT_FBX_EXPORT_FAST") != "0"
-
-
 # Depsgraph iterator items are invalidated on the next step. Keep only original
 # IDs and copied instance data, and update the cached ObjectWrapper on yield.
 _DupliInstance = namedtuple("_DupliInstance", ("parent", "object", "num_id", "matrix"))
@@ -1920,12 +1915,9 @@ class ObjectWrapper(metaclass=MetaObjectWrapper):
                 return True
 
     # #### Duplis...
-    def dupli_list_gen(self, depsgraph, dupli_index=None):
+    def dupli_list_gen(self, depsgraph, dupli_index):
         if self._tag == 'OB' and self.bdata.is_instancer:
-            if dupli_index is not None:
-                return dupli_index.for_parent(depsgraph, self.key)
-            return (ObjectWrapper(dup) for dup in depsgraph.object_instances
-                    if dup.parent and ObjectWrapper(dup.parent.original) == self)
+            return dupli_index.for_parent(depsgraph, self.key)
         return ()
 
 
