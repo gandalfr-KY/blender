@@ -107,6 +107,8 @@
 
 ## Adopted Flag Summary Table
 
+以下の `BLENDER_VRCHAT_OPT_*` フラグは A/B 検証時に使用した。採用した最適化は整理コミットで恒久統合し、フラグは撤去済み。
+
 Phase 1〜4 で採用した 9 件の `BLENDER_VRCHAT_OPT_*` 最適化は、すべてデフォルトで有効。A/B テストやトラブルシューティングでは、対象の環境変数を `0` に設定すると個別に無効にできる（例 `BLENDER_VRCHAT_OPT_OFFSCREEN_POOL=0`）。
 
 | Phase | フラグ | 主な実測結果 | コミット件名 |
@@ -122,6 +124,8 @@ Phase 1〜4 で採用した 9 件の `BLENDER_VRCHAT_OPT_*` 最適化は、す�
 | 4 | `BLENDER_VRCHAT_OPT_MIKKTSPACE_EDGE_PAIRING` | 130K 三角形の `calc_tangents` −22.3%〜−25.4% | MikkTSpace: Add BLENDER_VRCHAT_OPT_MIKKTSPACE_EDGE_PAIRING for linear welded-edge pairing |
 
 ## Wave 2 (Phases 5–9: MCP / Rendering / Mesh / UV-Bake / I/O)
+
+以下の `BLENDER_VRCHAT_OPT_*` フラグは A/B 検証時に使用した。採用した最適化は整理コミットで恒久統合し、フラグは撤去済み。
 
 **進捗ステータス**　実装・採否判定済み。
 
@@ -170,6 +174,8 @@ Phase 1〜4 で採用した 9 件の `BLENDER_VRCHAT_OPT_*` 最適化は、す�
 
 ## Wave 3 (Core / Mesh / UV / GPU)
 
+以下の `BLENDER_VRCHAT_OPT_*` フラグは A/B 検証時に使用した。採用した最適化は整理コミットで恒久統合し、フラグは撤去済み。
+
 **進捗ステータス**　`vrchat/world-performance` で 10 件を採用、2 件を撤回、1 件を保留。
 
 採用した最適化はすべてデフォルトで有効。A/B テストやトラブルシューティングでは、対象の環境変数に `=0` を指定すると個別に無効にできる（例 `BLENDER_VRCHAT_OPT_KDTREE_FAST_BALANCE=0`）。
@@ -200,3 +206,50 @@ Phase 1〜4 で採用した 9 件の `BLENDER_VRCHAT_OPT_*` 最適化は、す�
 | `BLENDER_VRCHAT_OPT_BAKE_MARGIN_BUCKETS` | `texture_margin.cc` | 撤回。バイナリヒープの等距離要素の処理順を維持するため、実際の複数アイランド UV マップでは従来経路への切り戻しが必要となり、処理時間は +1.0%。 |
 | `BLENDER_VRCHAT_OPT_EEVEE_LIGHT_DEPTH_SORT` | `eevee_light.cc`、`eevee_light_culling.bsl.hh` | 撤回。250 ライトで A/B を交互に実行した結果は計測ノイズの範囲（Vulkan +0.7%、OpenGL −1.3%）。256 レーンのタイル単位の順位付けループはバリア 1 回で済み、ビトニックソートは 36 回を要する。 |
 | `BLENDER_VRCHAT_OPT_EEVEE_SHADOW_CASTER_BROADPHASE` | `eevee_shadow_tag_usage_*.glsl` | 保留。頂点シェーダーのシャドウタグ付けが GPU 上で確定した境界を読むため、描画コマンドの契約を広範囲に変更する必要がある。 |
+
+
+
+## Wave 4 (Core / Undo / I/O / Mesh / Bake)
+
+以下の `BLENDER_VRCHAT_OPT_*` フラグは A/B 検証時に使用した。採用した最適化は整理コミットで恒久統合し、フラグは撤去済み。
+
+**進捗ステータス**　`vrchat/world-performance` で 9 件を採用、撤回は 0 件。全 9 件で A/B の結果が完全一致。
+
+採用した最適化はすべてデフォルトで有効。A/B テストやトラブルシューティングでは、対象の環境変数に `=0` を指定すると個別に無効にできる（例 `BLENDER_VRCHAT_OPT_LIB_QUERY_INDIRECT_FAST=0`）。
+
+### ID とオブジェクトの一括操作
+
+- `BLENDER_VRCHAT_OPT_LIB_QUERY_INDIRECT_FAST`（`158cef4b`、`source/blender/blenkernel/intern/lib_query.cc`）。リンクライブラリがない場合は `library_ID_is_used` を $O(1)$ で終了し、走査時はローカル／リンク ID を絞り込む。一括削除・結合で $O(K \cdot |Main|)$ の走査を省く。結果は完全一致。
+- `BLENDER_VRCHAT_OPT_LIB_REMAP_BATCH`（`cc6cc3b7`、`lib_remap.cc`、`BKE_lib_remap.hh`、`lib_id_delete.cc`）。`BKE_libblock_remap_multiple_locked` で Main 全体に対するコレクション、メタボール、オブジェクトデータ、ノードツリー、Depsgraph の後処理をペアごとのループから外す。空のリマッパーでは早期終了し、再リンクの対応関係を $O(|ids|+|pairs|)$ で反転する。`BKE_libblock_relink_to_newid_multiple` を追加し、`lib_id_delete` の 2 パス目の重複走査を省く。結果は完全一致。
+- `BLENDER_VRCHAT_OPT_OBJECT_BULK_OPS`（`21d47bee`、`collection.cc`、`BKE_collection.hh`、`object_add.cc`、`ED_object.hh`、`mesh_join.cc`）。`mesh_join` で `base_free_and_unlink_batch` を使い、`join_shape_keys` ではハッシュ索引を使って変換をメッシュごとに一度だけ行う。`duplicate_exec` で複数オブジェクトのコレクション追加と再リンクをまとめ、複数削除時はライブラリオーバーライドのコレクションを必要時に索引化する。単一オブジェクトの $O(1)$ 経路を維持する。`world_walkthrough/large`（4,015 オブジェクト）で `join_500_ms` は **−66.0%〜−73.1%**（1,202.71 → 323.74 ms、3.7 倍速）、`delete_500_ms` は **−56.7%〜−67.9%**（429.68 → 137.87 ms、3.1 倍速）、`join_shapekeys_40x30_ms` は **−34.5%〜−42.3%**、`dup_linked_500_ms` は A/B 交互実行で **−4.2%**。結果は完全一致。
+
+### Undo
+
+- `BLENDER_VRCHAT_OPT_MEMFILE_UNDO_READ_FAST`（`5dd37f12`、`undofile.cc`、`BLO_undofile.hh`、`readfile.cc`、`main_namemap.cc`、`memfile_undo.cc`）。変更のない `BLO_CODE_DATA` ブロックを `MemFileReader` でコピーせずにスキップし、`BLO_memfile_read_at` の独立したカーソルで二次時間のシークを回避する。現プロセスの DNA と `compflags` をキャッシュし、`read_undo_tag_all_noundo_ids` にローカルシーンの早期終了を加える。`memfile_undosys_step_decode` でアーマチュアを $O(1)$ で直接判定し、`main_namemap` のキーに元の文字列を参照する `StringRef` を使う。4,015 オブジェクトで `undo_pop_8x_ms` は 1,250.89 → 1,150.36 ms（**−8.0%**）、`redo_8x_ms` は 1,542.41 → 1,353.75 ms（**−12.2%**）、`undo_push_8x_ms` は **−2.9%**。結果は完全一致。
+
+### glTF・FBX の入出力
+
+- `BLENDER_VRCHAT_OPT_FBX_ENCODE_FAST`（`3f8ad80b`、`scripts/addons_core/io_scene_fbx/`）。バイナリをメモリ上の `bytearray` に書き込み、整数でオフセットを管理して `write()` 144 万回と `tell()` 19.3 万回を省く。ジオメトリの重複チェックも追加する。`world_walkthrough/large` の `fbx_export_ms` は 2,540.34 → 2,149.01 ms（**−15.4%**）。FBX 7400／7500 の両方でバイト単位で一致。
+- `BLENDER_VRCHAT_OPT_GLTF_IO_V2_FAST`（`337035f7`、`scripts/addons_core/io_scene_gltf2/`）。フックがない場合は共有メッシュの検証結果を再利用し、JSON の再帰的な補正と走査を簡略化する。インポート時のノード解析と変換・スケール計算を高速化する。`world_walkthrough/large` の `glb_export_ms` は 1,239.23 → 964.90 ms（**−22.1%**、SHA-256 でバイト単位の一致を確認）、`glb_import_ms` は 1,155.11 → 1,024.54 ms（**−11.3%**、7,814 オブジェクトが完全一致）。
+
+### メッシュとベイク
+
+- `BLENDER_VRCHAT_OPT_BMESH_CONVERT_FAST`（`f9093492`、`source/blender/bmesh/intern/bmesh_mesh_convert.cc`）。両方向の変換で単純な POD レイヤーにインラインの `memcpy` を使い、一時的な `.uv_pin` の確保を省く。頂点・辺の属性、面法線、シェイプキーの書き戻しを並列化する。シェイプキー 40 個付きの 64K メッシュで `bmesh_enter` は 54.99 → 40.82 ms（**−25.8%**）、`bmesh_exit` は 35.22 → 20.78 ms（**−41.0%**）。結果は完全一致。
+- `BLENDER_VRCHAT_OPT_BEVEL_FAST`（`de0226bc`、`source/blender/bmesh/tools/bmesh_bevel.cc`）。UV バケットにインライン容量付きの小さな `Vector` を使い、`update_uv_vert_map` を短絡する。順序を維持した `BevVert` と `F_EDGE` 面のリストでメッシュ全体の走査 8〜10 回とハッシュ検索を省き、マップの容量を事前確保する。部分ベベル（25K グリッド、辺の 10%）は 259.22 → 214.91 ms（**−17.1%**）、全辺のベベル（10K グリッド）は 933.93 → 904.02 ms（**−3.2%**）。結果は完全一致。
+- `BLENDER_VRCHAT_OPT_BAKE_PREP_PARALLEL`（`c59599cf`、`source/blender/render/intern/bake.cc`）。選択物からアクティブへの投影で未使用のローポリメッシュのコピーと接線生成を省く。キャッシュ済みの `corner_tris` と `face_normals` を再利用し、三角形の準備、マスクの書き込み、法線空間の変換を並列化する。2K の選択物からアクティブへの接線空間法線ベイクは 993.87 → 829.46 ms（**−16.5%**）。float32 ピクセルは SHA-256 でビット単位の一致を確認した。
+
+## コードベース整理・A/B フラグ撤去（Hydrogen / Neon レビュー反映）
+
+- **Gemini 4 Hydrogen** が全 45 コミットを 2 トラックで監査し、Waves 1–4 の全体方針を検証した。**Gemini 4 Neon** が整理後の変更をレビューした。
+- Waves 1–4 で採用した最適化をすべて恒久統合した。67 ファイルから `BLENDER_VRCHAT_OPT_*` 環境変数スイッチ、常に真を返すヘルパー、到達不能になった旧 A/B 分岐を撤去し、差し引き 1,200 行超を削減した。`source/`、`scripts/`、`intern/` に残る同フラグは **0 件**。圧縮テクスチャ、リンクライブラリ、AABB 以外の k-DOP、フック、モディファイア、剛体など、実行時の条件や挙動に必要なフォールバックはすべて維持した。
+
+- 整理コミットは `208609e6`、`fa901e5c`、`3234967c`。
+
+### レビューで反映した主な修正
+
+- `intern/eigen/intern/linear_solver.h`、`linear_solver.cc`、`uv_parametrizer.cc` では、相対パスの `#include` による迂回を廃止した。移植性のある C API `EIG_linear_solver_reset_matrix()` を設け、圧縮形式の疎行列パターンが一致することを確認してから ABF++ の `SparseLU` を再利用する。
+- `source/blender/render/intern/pipeline.cc` と `depsgraph.cc` では、`static Main` の番兵を自明に破棄可能なオブジェクトのアドレスに置き換えた。パイプラインのグラフ再構築前に `DEG_graph_mark_cows_for_sync_before_rebuild()` を呼び、再利用グラフを `0` でタグ付けしてカメラの変換、ドライバー、シーケンサーなど時間に依存しない要素を再評価する。バックグラウンドでの解放時も `GPU_render_begin/end` の対応を保証した。
+- `source/blender/bmesh/tools/bmesh_bevel.cc` では `std::variant`、`std::visit`、一時的な `Set` を撤去し、フルベベルをさらに **870 ms** まで短縮した。`bmesh_mesh_convert.cc` の `BM_mesh_bm_to_me` からは、データ競合を起こす旧 `update_shapekey_indices` 分岐を削除した。
+- `source/blender/geometry/intern/uv_pack.cc` では、UDIM 番号が大きい場合の float32 の丸め誤差に対応するため、`IslandOverlapIndex::bounds()` を `std::nextafterf` で外側に 1 ULP 広げた。
+- `source/blender/blenkernel/intern/collection.cc` で空コレクションの再構築を修正し、`lib_remap.cc` では `VectorSet` で `node_destinations` の重複を除いた。`main.cc` の `BKE_main_clear` にオフスクリーンプールの無効化を追加し、`gpu_framebuffer.cc` では深度フレームバッファの共有を確認した。
+- `gpu_memory_budget.cc` では終了時の `FreeLibrary` 呼び出しを省いた。`vk_context.cc` では Vulkan のステージング領域の圧迫に関する OS/DXGI チェックに時間間隔を設け、フラッシュ後にチェックの状態をリセットする。`MOD_weighted_normal.cc` ではヒット率の低い `sort_mode_pairs` を廃止し、`BLI_kdtree.hh` では不要な `nodes[i].d` スロットの復元を削除した。
