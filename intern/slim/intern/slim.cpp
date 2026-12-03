@@ -13,14 +13,13 @@
 
 #include "BLI_assert.h"
 #include "BLI_math_base.h" /* M_PI */
+#include "BLI_task.hh"
 
 #include <algorithm>
 #include <vector>
 
 #include <Eigen/Geometry>
-#include <Eigen/IterativeLinearSolvers>
 #include <Eigen/SVD>
-#include <Eigen/SparseCholesky>
 
 namespace slim {
 
@@ -246,45 +245,50 @@ static inline void compute_surface_gradient_matrix(const Eigen::MatrixXd &V,
   D2 = F2.col(0).asDiagonal() * Dx + F2.col(1).asDiagonal() * Dy + F2.col(2).asDiagonal() * Dz;
 }
 
-static inline void compute_weighted_jacobians(SLIMData &s, const Eigen::MatrixXd &uv)
+template<typename Function> static void for_each_face(const int faces_num, const Function &fn)
 {
-  BLI_assert(s.valid);
-
-  /* Ji=[D1*u,D2*u,D1*v,D2*v] */
-  s.Ji.col(0) = s.Dx * uv.col(0);
-  s.Ji.col(1) = s.Dy * uv.col(0);
-  s.Ji.col(2) = s.Dx * uv.col(1);
-  s.Ji.col(3) = s.Dy * uv.col(1);
-
-  /* Add weights. */
-  Eigen::VectorXd weights = s.weightPerFaceMap.cast<double>();
-  s.Ji.col(0) = weights.cwiseProduct(s.Ji.col(0));
-  s.Ji.col(1) = weights.cwiseProduct(s.Ji.col(1));
-  s.Ji.col(2) = weights.cwiseProduct(s.Ji.col(2));
-  s.Ji.col(3) = weights.cwiseProduct(s.Ji.col(3));
-}
-
-static inline void compute_unweighted_jacobians(SLIMData &s, const Eigen::MatrixXd &uv)
-{
-  BLI_assert(s.valid);
-
-  /* Ji=[D1*u,D2*u,D1*v,D2*v] */
-  s.Ji.col(0) = s.Dx * uv.col(0);
-  s.Ji.col(1) = s.Dy * uv.col(0);
-  s.Ji.col(2) = s.Dx * uv.col(1);
-  s.Ji.col(3) = s.Dy * uv.col(1);
+  using namespace blender;
+  const auto run = [&](const IndexRange range) {
+    for (const int face : range) {
+      fn(face);
+    }
+  };
+  const IndexRange faces(faces_num);
+  if (faces_num >= 2048) {
+    threading::parallel_for(faces, 256, run);
+  }
+  else {
+    run(faces);
+  }
 }
 
 static inline void compute_jacobians(SLIMData &s, const Eigen::MatrixXd &uv)
 {
   BLI_assert(s.valid);
 
-  if (s.withWeightedParameterization) {
-    compute_weighted_jacobians(s, uv);
-  }
-  else {
-    compute_unweighted_jacobians(s, uv);
-  }
+  /* Ji = [Dx*u, Dy*u, Dx*v, Dy*v]. Sum in ascending vertex order as in the sparse product. */
+  for_each_face(s.f_n, [&](const int i) {
+    const SLIMData::FaceData &face = s.faces[i];
+    double du_dx = 0.0, du_dy = 0.0, dv_dx = 0.0, dv_dy = 0.0;
+    for (int j = 0; j < face.vertices_num; j++) {
+      const int vertex = face.dofs[j];
+      du_dx += face.gradients[0][j] * uv(vertex, 0);
+      du_dy += face.gradients[1][j] * uv(vertex, 0);
+      dv_dx += face.gradients[0][j] * uv(vertex, 1);
+      dv_dy += face.gradients[1][j] * uv(vertex, 1);
+    }
+    if (s.withWeightedParameterization) {
+      const double weight = s.weightPerFaceMap(i);
+      du_dx *= weight;
+      du_dy *= weight;
+      dv_dx *= weight;
+      dv_dy *= weight;
+    }
+    s.Ji(i, 0) = du_dx;
+    s.Ji(i, 1) = du_dy;
+    s.Ji(i, 2) = dv_dx;
+    s.Ji(i, 3) = dv_dy;
+  });
 }
 
 static inline void update_weights_and_closest_rotations(SLIMData &s, Eigen::MatrixXd &uv)
@@ -295,7 +299,7 @@ static inline void update_weights_and_closest_rotations(SLIMData &s, Eigen::Matr
   const double eps = 1e-8;
   double exp_f = s.exp_factor;
 
-  for (int i = 0; i < s.Ji.rows(); ++i) {
+  for_each_face(s.f_n, [&](const int i) {
     using Mat2 = Eigen::Matrix<double, 2, 2>;
     using Vec2 = Eigen::Matrix<double, 2, 1>;
     Mat2 ji, ri, ti, ui, vi;
@@ -395,7 +399,7 @@ static inline void update_weights_and_closest_rotations(SLIMData &s, Eigen::Matr
     s.Ri(i, 1) = ri(1, 0);
     s.Ri(i, 2) = ri(0, 1);
     s.Ri(i, 3) = ri(1, 1);
-  }
+  });
 }
 
 template<typename DerivedV, typename DerivedF>
@@ -424,150 +428,154 @@ static inline void local_basis(const Eigen::PlainObjectBase<DerivedV> &V,
   }
 }
 
+static void precompute_linear_system(SLIMData &s)
+{
+  {
+    Eigen::MatrixXd F1, F2, F3;
+    local_basis(s.V, s.F, F1, F2, F3);
+    Eigen::SparseMatrix<double> dx, dy;
+    compute_surface_gradient_matrix(s.V, s.F, F1, F2, dx, dy);
+
+    s.faces.resize(s.f_n);
+    for_each_face(s.f_n, [&](const int i) {
+      std::array<int, 3> vertices = {s.F(i, 0), s.F(i, 1), s.F(i, 2)};
+      std::sort(vertices.begin(), vertices.end());
+      const int count = std::unique(vertices.begin(), vertices.end()) - vertices.begin();
+      SLIMData::FaceData &face = s.faces[i];
+      face.vertices_num = count;
+      for (int j = 0; j < count; j++) {
+        const int vertex = vertices[j];
+        face.dofs[j] = vertex;
+        face.dofs[count + j] = s.v_n + vertex;
+        face.gradients[0][j] = dx.coeff(i, vertex);
+        face.gradients[1][j] = dy.coeff(i, vertex);
+      }
+    });
+  }
+
+  const int dofs_num = 2 * s.v_n;
+  s.L.resize(dofs_num, dofs_num);
+  {
+    std::vector<Eigen::Triplet<double>> entries;
+    entries.reserve(size_t(dofs_num) + 21 * s.faces.size());
+    for (int i = 0; i < dofs_num; i++) {
+      entries.emplace_back(i, i, 0.0);
+    }
+    for (const SLIMData::FaceData &face : s.faces) {
+      const int count = 2 * face.vertices_num;
+      for (int col = 0; col < count; col++) {
+        for (int row = col; row < count; row++) {
+          entries.emplace_back(face.dofs[row], face.dofs[col], 0.0);
+        }
+      }
+    }
+    s.L.setFromTriplets(entries.begin(), entries.end());
+  }
+
+  BLI_assert(s.L.isCompressed());
+  const int *columns = s.L.outerIndexPtr();
+  const int *rows = s.L.innerIndexPtr();
+  for_each_face(s.f_n, [&](const int i) {
+    SLIMData::FaceData &face = s.faces[i];
+    const int count = 2 * face.vertices_num;
+    int offset_index = 0;
+    for (int col = 0; col < count; col++) {
+      const int dof = face.dofs[col];
+      const int *position = rows + columns[dof];
+      const int *end = rows + columns[dof + 1];
+      for (int row = col; row < count; row++) {
+        position = std::lower_bound(position, end, face.dofs[row]);
+        BLI_assert(position != end && *position == face.dofs[row]);
+        face.lower_offsets[offset_index++] = position - rows;
+      }
+    }
+  });
+
+  s.solver.analyzePattern(s.L);
+}
+
 static inline void pre_calc(SLIMData &s)
 {
   BLI_assert(s.valid);
   if (!s.has_pre_calc) {
     s.v_n = s.v_num;
     s.f_n = s.f_num;
-
     s.dim = 2;
-    Eigen::MatrixXd F1, F2, F3;
-    local_basis(s.V, s.F, F1, F2, F3);
-    compute_surface_gradient_matrix(s.V, s.F, F1, F2, s.Dx, s.Dy);
+
+    precompute_linear_system(s);
 
     s.W_11.resize(s.f_n);
     s.W_12.resize(s.f_n);
     s.W_21.resize(s.f_n);
     s.W_22.resize(s.f_n);
-
-    s.Dx.makeCompressed();
-    s.Dy.makeCompressed();
-    s.Dz.makeCompressed();
     s.Ri.resize(s.f_n, s.dim * s.dim);
     s.Ji.resize(s.f_n, s.dim * s.dim);
-    s.rhs.resize(s.dim * s.v_num);
-
-    /* Flattened weight matrix. */
-    s.WGL_M.resize(s.dim * s.dim * s.f_n);
-    for (int i = 0; i < s.dim * s.dim; i++) {
-      for (int j = 0; j < s.f_n; j++) {
-        s.WGL_M(i * s.f_n + j) = s.M(j);
-      }
-    }
-
-    s.first_solve = true;
+    s.rhs.resize(s.dim * s.v_n);
+    s.face_energies.resize(s.f_n);
     s.has_pre_calc = true;
   }
 }
 
-static inline void buildA(SLIMData &s, Eigen::SparseMatrix<double> &A)
+static inline void build_linear_system(SLIMData &s)
 {
   BLI_assert(s.valid);
-  /* Formula (35) in paper. */
-  std::vector<Eigen::Triplet<double>> IJV;
+  double *values = s.L.valuePtr();
+  std::fill_n(values, s.L.nonZeros(), 0.0);
+  s.rhs.setZero();
 
-  IJV.reserve(4 * (s.Dx.outerSize() + s.Dy.outerSize()));
+  /* Form A^T M A and A^T M b directly from the four residual blocks. Keep the block and
+   * face order of the sparse products, and apply the area to the transposed factor first. */
+  const Eigen::VectorXd *weights[2][2] = {{&s.W_11, &s.W_12}, {&s.W_21, &s.W_22}};
+  for (int output = 0; output < 2; output++) {
+    for (int axis = 0; axis < 2; axis++) {
+      for (int i = 0; i < s.f_n; i++) {
+        const SLIMData::FaceData &face = s.faces[i];
+        const double w_u = (*weights[output][0])(i);
+        const double w_v = (*weights[output][1])(i);
+        const double face_weight = s.weightPerFaceMap(i);
+        const double target = w_u * s.Ri(i, 2 * axis) + w_v * s.Ri(i, 2 * axis + 1);
+        const double area = s.M(i);
+        std::array<double, 6> residual;
+        std::array<double, 6> weighted_residual;
+        const int vertices_num = face.vertices_num;
+        const int dofs_num = 2 * vertices_num;
+        for (int j = 0; j < vertices_num; j++) {
+          const double gradient = face_weight * face.gradients[axis][j];
+          residual[j] = gradient * w_u;
+          residual[vertices_num + j] = gradient * w_v;
+          weighted_residual[j] = residual[j] * area;
+          weighted_residual[vertices_num + j] = residual[vertices_num + j] * area;
+        }
 
-  /* A = [W11*Dx, W12*Dx;
-   *      W11*Dy, W12*Dy;
-   *      W21*Dx, W22*Dx;
-   *      W21*Dy, W22*Dy]; */
-  for (int k = 0; k < s.Dx.outerSize(); ++k) {
-    for (Eigen::SparseMatrix<double>::InnerIterator it(s.Dx, k); it; ++it) {
-      int dx_r = it.row();
-      int dx_c = it.col();
-      double val = it.value();
-      double weight = s.weightPerFaceMap(dx_r);
-
-      IJV.emplace_back(dx_r, dx_c, weight * val * s.W_11(dx_r));
-      IJV.emplace_back(dx_r, s.v_n + dx_c, weight * val * s.W_12(dx_r));
-
-      IJV.emplace_back(2 * s.f_n + dx_r, dx_c, weight * val * s.W_21(dx_r));
-      IJV.emplace_back(2 * s.f_n + dx_r, s.v_n + dx_c, weight * val * s.W_22(dx_r));
+        int offset_index = 0;
+        for (int col = 0; col < dofs_num; col++) {
+          s.rhs(face.dofs[col]) += weighted_residual[col] * target;
+          for (int row = col; row < dofs_num; row++) {
+            values[face.lower_offsets[offset_index++]] += weighted_residual[row] * residual[col];
+          }
+        }
+      }
     }
   }
 
-  for (int k = 0; k < s.Dy.outerSize(); ++k) {
-    for (Eigen::SparseMatrix<double>::InnerIterator it(s.Dy, k); it; ++it) {
-      int dy_r = it.row();
-      int dy_c = it.col();
-      double val = it.value();
-      double weight = s.weightPerFaceMap(dy_r);
-
-      IJV.emplace_back(s.f_n + dy_r, dy_c, weight * val * s.W_11(dy_r));
-      IJV.emplace_back(s.f_n + dy_r, s.v_n + dy_c, weight * val * s.W_12(dy_r));
-
-      IJV.emplace_back(3 * s.f_n + dy_r, dy_c, weight * val * s.W_21(dy_r));
-      IJV.emplace_back(3 * s.f_n + dy_r, s.v_n + dy_c, weight * val * s.W_22(dy_r));
-    }
-  }
-
-  A.setFromTriplets(IJV.begin(), IJV.end());
-}
-
-static inline void buildRhs(SLIMData &s, const Eigen::SparseMatrix<double> &At)
-{
-  BLI_assert(s.valid);
-
-  Eigen::VectorXd f_rhs(s.dim * s.dim * s.f_n);
-  f_rhs.setZero();
-
-  /* b = [W11*R11 + W12*R21; (formula (36))
-   *      W11*R12 + W12*R22;
-   *      W21*R11 + W22*R21;
-   *      W21*R12 + W22*R22]; */
-  for (int i = 0; i < s.f_n; i++) {
-    f_rhs(i + 0 * s.f_n) = s.W_11(i) * s.Ri(i, 0) + s.W_12(i) * s.Ri(i, 1);
-    f_rhs(i + 1 * s.f_n) = s.W_11(i) * s.Ri(i, 2) + s.W_12(i) * s.Ri(i, 3);
-    f_rhs(i + 2 * s.f_n) = s.W_21(i) * s.Ri(i, 0) + s.W_22(i) * s.Ri(i, 1);
-    f_rhs(i + 3 * s.f_n) = s.W_21(i) * s.Ri(i, 2) + s.W_22(i) * s.Ri(i, 3);
-  }
-
-  Eigen::VectorXd uv_flat(s.dim * s.v_n);
-  for (int i = 0; i < s.dim; i++) {
-    for (int j = 0; j < s.v_n; j++) {
-      uv_flat(s.v_n * i + j) = s.V_o(j, i);
-    }
-  }
-
-  s.rhs = (At * s.WGL_M.asDiagonal() * f_rhs + s.proximal_p * uv_flat);
-}
-
-static inline void add_soft_constraints(SLIMData &s, Eigen::SparseMatrix<double> &L)
-{
-  BLI_assert(s.valid);
-  int v_n = s.v_num;
+  /* Each column starts with its reserved diagonal. */
+  const int *diagonal = s.L.outerIndexPtr();
   for (int d = 0; d < s.dim; d++) {
+    for (int v = 0; v < s.v_n; v++) {
+      const int dof = d * s.v_n + v;
+      values[diagonal[dof]] += s.proximal_p;
+      s.rhs(dof) += s.proximal_p * s.V_o(v, d);
+    }
     for (int i = 0; i < s.b.rows(); i++) {
-      int v_idx = s.b(i);
-      s.rhs(d * v_n + v_idx) += s.soft_const_p * s.bc(i, d);          /* Right hand side. */
-      L.coeffRef(d * v_n + v_idx, d * v_n + v_idx) += s.soft_const_p; /* Diagonal of matrix. */
+      const int v_idx = s.b(i);
+      if (v_idx < 0 || v_idx >= s.v_n) {
+        continue;
+      }
+      const int dof = d * s.v_n + v_idx;
+      values[diagonal[dof]] += s.soft_const_p;
+      s.rhs(dof) += s.soft_const_p * s.bc(i, d);
     }
   }
-}
-
-static inline void build_linear_system(SLIMData &s, Eigen::SparseMatrix<double> &L)
-{
-  BLI_assert(s.valid);
-  /* Formula (35) in paper. */
-  Eigen::SparseMatrix<double> A(s.dim * s.dim * s.f_n, s.dim * s.v_n);
-  buildA(s, A);
-
-  Eigen::SparseMatrix<double> At = A.transpose();
-  At.makeCompressed();
-
-  Eigen::SparseMatrix<double> id_m(At.rows(), At.rows());
-  id_m.setIdentity();
-
-  /* Add proximal penalty. */
-  L = At * s.WGL_M.asDiagonal() * A + s.proximal_p * id_m; /* Add also a proximal term. */
-  L.makeCompressed();
-
-  buildRhs(s, At);
-  Eigen::SparseMatrix<double> OldL = L;
-  add_soft_constraints(s, L);
-  L.makeCompressed();
 }
 
 static inline double compute_energy_with_jacobians(SLIMData &s,
@@ -577,10 +585,8 @@ static inline double compute_energy_with_jacobians(SLIMData &s,
                                                    bool gatherSingularValues)
 {
   BLI_assert(s.valid);
-  double energy = 0;
-
-  Eigen::Matrix<double, 2, 2> ji;
-  for (int i = 0; i < s.f_n; i++) {
+  for_each_face(s.f_n, [&](const int i) {
+    Eigen::Matrix<double, 2, 2> ji;
     ji(0, 0) = Ji(i, 0);
     ji(0, 1) = Ji(i, 1);
     ji(1, 0) = Ji(i, 2);
@@ -596,11 +602,11 @@ static inline double compute_energy_with_jacobians(SLIMData &s,
 
     switch (s.slim_energy) {
       case SLIMData::ARAP: {
-        energy += areas(i) * (pow(s1 - 1, 2) + pow(s2 - 1, 2));
+        s.face_energies(i) = areas(i) * (pow(s1 - 1, 2) + pow(s2 - 1, 2));
         break;
       }
       case SLIMData::SYMMETRIC_DIRICHLET: {
-        energy += areas(i) * (pow(s1, 2) + pow(s1, -2) + pow(s2, 2) + pow(s2, -2));
+        s.face_energies(i) = areas(i) * (pow(s1, 2) + pow(s1, -2) + pow(s2, 2) + pow(s2, -2));
 
         if (gatherSingularValues) {
           singularValues(i) = s1;
@@ -609,25 +615,30 @@ static inline double compute_energy_with_jacobians(SLIMData &s,
         break;
       }
       case SLIMData::EXP_SYMMETRIC_DIRICHLET: {
-        energy += areas(i) *
-                  exp(s.exp_factor * (pow(s1, 2) + pow(s1, -2) + pow(s2, 2) + pow(s2, -2)));
+        s.face_energies(i) = areas(i) * exp(s.exp_factor *
+                                            (pow(s1, 2) + pow(s1, -2) + pow(s2, 2) + pow(s2, -2)));
         break;
       }
       case SLIMData::LOG_ARAP: {
-        energy += areas(i) * (pow(log(s1), 2) + pow(log(s2), 2));
+        s.face_energies(i) = areas(i) * (pow(log(s1), 2) + pow(log(s2), 2));
         break;
       }
       case SLIMData::CONFORMAL: {
-        energy += areas(i) * ((pow(s1, 2) + pow(s2, 2)) / (2 * s1 * s2));
+        s.face_energies(i) = areas(i) * ((pow(s1, 2) + pow(s2, 2)) / (2 * s1 * s2));
         break;
       }
       case SLIMData::EXP_CONFORMAL: {
-        energy += areas(i) * exp(s.exp_factor * ((pow(s1, 2) + pow(s2, 2)) / (2 * s1 * s2)));
+        s.face_energies(i) = areas(i) *
+                             exp(s.exp_factor * ((pow(s1, 2) + pow(s2, 2)) / (2 * s1 * s2)));
         break;
       }
     }
-  }
+  });
 
+  double energy = 0.0;
+  for (int i = 0; i < s.f_n; i++) {
+    energy += s.face_energies(i);
+  }
   return energy;
 }
 
@@ -636,7 +647,11 @@ static inline double compute_soft_const_energy(SLIMData &s, Eigen::MatrixXd &V_o
   BLI_assert(s.valid);
   double e = 0;
   for (int i = 0; i < s.b.rows(); i++) {
-    e += s.soft_const_p * (s.bc.row(i) - V_o.row(s.b(i))).squaredNorm();
+    const int v_idx = s.b(i);
+    if (v_idx < 0 || v_idx >= s.v_n) {
+      continue;
+    }
+    e += s.soft_const_p * (s.bc.row(i) - V_o.row(v_idx)).squaredNorm();
   }
   return e;
 }
@@ -761,41 +776,15 @@ inline double computeGlobalScaleInvarianceFactor(Eigen::VectorXd &singularValues
   return 1 / x;
 }
 
-using ArapSolver = Eigen::SimplicialLDLT<Eigen::SparseMatrix<double>>;
-
-static inline void solve_weighted_arap(SLIMData &s,
-                                       Eigen::MatrixXd &uv,
-                                       ArapSolver &solver,
-                                       std::vector<int> &outer_indices,
-                                       std::vector<int> &inner_indices)
+static inline void solve_weighted_arap(SLIMData &s, Eigen::MatrixXd &uv)
 {
   BLI_assert(s.valid);
-  using namespace Eigen;
-
-  Eigen::SparseMatrix<double> L;
-  build_linear_system(s, L);
-
-  /* Solve. */
-  BLI_assert(L.rows() == L.cols() && L.isCompressed());
-  const int *outer = L.outerIndexPtr();
-  const int *inner = L.innerIndexPtr();
-  if (outer_indices.size() != size_t(L.outerSize() + 1) ||
-      inner_indices.size() != size_t(L.nonZeros()) ||
-      !std::equal(outer_indices.begin(), outer_indices.end(), outer) ||
-      !std::equal(inner_indices.begin(), inner_indices.end(), inner))
-  {
-    solver.analyzePattern(L);
-    outer_indices.assign(outer, outer + L.outerSize() + 1);
-    inner_indices.clear();
-    if (L.nonZeros() != 0) {
-      inner_indices.assign(inner, inner + L.nonZeros());
-    }
-  }
-  solver.factorize(L);
-  if (solver.info() != Eigen::Success) {
+  build_linear_system(s);
+  s.solver.factorize(s.L);
+  if (s.solver.info() != Eigen::Success) {
     throw SlimFailedException();
   }
-  const Eigen::VectorXd Uc = solver.solve(s.rhs);
+  const Eigen::VectorXd Uc = s.solver.solve(s.rhs);
 
   for (int i = 0; i < Uc.size(); i++) {
     if (!std::isfinite(Uc(i))) {
@@ -811,9 +800,6 @@ static inline void solve_weighted_arap(SLIMData &s,
 Eigen::MatrixXd slim_solve(SLIMData &data, int iter_num)
 {
   BLI_assert(data.valid);
-  ArapSolver solver;
-  std::vector<int> outer_indices;
-  std::vector<int> inner_indices;
   Eigen::VectorXd singularValues;
   bool are_pins_present = data.b.rows() > 0;
 
@@ -828,7 +814,7 @@ Eigen::MatrixXd slim_solve(SLIMData &data, int iter_num)
 
     /* Solve Weighted Proxy. */
     update_weights_and_closest_rotations(data, dest_res);
-    solve_weighted_arap(data, dest_res, solver, outer_indices, inner_indices);
+    solve_weighted_arap(data, dest_res);
 
     std::function<double(Eigen::MatrixXd &)> compute_energy_func = [&](Eigen::MatrixXd &aaa) {
       return are_pins_present ? compute_energy(data, aaa, singularValues) :
@@ -845,8 +831,14 @@ Eigen::MatrixXd slim_solve(SLIMData &data, int iter_num)
     if (are_pins_present) {
       data.globalScaleInvarianceFactor = computeGlobalScaleInvarianceFactor(singularValues,
                                                                             data.M);
-      data.Dx /= data.globalScaleInvarianceFactor;
-      data.Dy /= data.globalScaleInvarianceFactor;
+      for_each_face(data.f_n, [&](const int i) {
+        SLIMData::FaceData &face = data.faces[i];
+        for (auto &gradient : face.gradients) {
+          for (int j = 0; j < face.vertices_num; j++) {
+            gradient[j] /= data.globalScaleInvarianceFactor;
+          }
+        }
+      });
       data.energy = compute_energy(data, data.V_o, singularValues) / data.mesh_area;
     }
   }

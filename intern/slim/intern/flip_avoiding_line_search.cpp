@@ -7,9 +7,15 @@
  * \ingroup intern_slim
  */
 
-#include "flip_avoiding_line_search.h"
+#include "slim.h"
+
+#include "BLI_task.hh"
 
 #include <Eigen/Dense>
+
+#include <functional>
+#include <limits>
+#include <vector>
 
 namespace slim {
 
@@ -80,7 +86,7 @@ static inline double get_smallest_pos_quad_zero(double a, double b, double c)
   }
 
   if (!std::isfinite(t1) || !std::isfinite(t2)) {
-    throw SlimFailedException();
+    return std::numeric_limits<double>::quiet_NaN();
   }
 
   double tmp_n = min(t1, t2);
@@ -101,7 +107,7 @@ static inline double get_smallest_pos_quad_zero(double a, double b, double c)
 
 static inline double get_min_pos_root_2D(const Eigen::MatrixXd &uv,
                                          const Eigen::MatrixXi &F,
-                                         Eigen::MatrixXd &d,
+                                         const Eigen::MatrixXd &d,
                                          int f)
 {
   using namespace std;
@@ -134,15 +140,32 @@ static inline double get_min_pos_root_2D(const Eigen::MatrixXd &uv,
 
 static inline double compute_max_step_from_singularities(const Eigen::MatrixXd &uv,
                                                          const Eigen::MatrixXi &F,
-                                                         Eigen::MatrixXd &d)
+                                                         const Eigen::MatrixXd &d)
 {
-  using namespace std;
+  using namespace blender;
   double max_step = INFINITY;
+  const auto reduce_step = [&](const double root) {
+    if (std::isnan(root)) {
+      throw SlimFailedException();
+    }
+    max_step = std::min(max_step, root);
+  };
 
-  /* The if statement is outside the for loops to avoid branching/ease parallelizing. */
-  for (int f = 0; f < F.rows(); f++) {
-    double min_positive_root = get_min_pos_root_2D(uv, F, d, f);
-    max_step = min(max_step, min_positive_root);
+  if (F.rows() >= 2048) {
+    std::vector<double> roots(F.rows());
+    threading::parallel_for(IndexRange(F.rows()), 256, [&](const IndexRange range) {
+      for (const int f : range) {
+        roots[f] = get_min_pos_root_2D(uv, F, d, f);
+      }
+    });
+    for (const double root : roots) {
+      reduce_step(root);
+    }
+  }
+  else {
+    for (int f = 0; f < F.rows(); f++) {
+      reduce_step(get_min_pos_root_2D(uv, F, d, f));
+    }
   }
   return max_step;
 }

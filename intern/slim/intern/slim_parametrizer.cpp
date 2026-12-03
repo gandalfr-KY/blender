@@ -6,12 +6,16 @@
  * \ingroup intern_slim
  */
 
-#include <cstdlib>
+#include <algorithm>
+#include <exception>
 
 #include "slim.h"
 #include "slim_matrix_transfer.h"
 
 #include "area_compensation.h"
+
+#include "BLI_task.hh"
+#include "BLI_threads.h"
 
 #include <Eigen/Dense>
 #include <Eigen/Sparse>
@@ -142,15 +146,46 @@ void MatrixTransfer::parametrize_live(MatrixTransferChart &chart,
 
 void MatrixTransfer::parametrize()
 {
+  const auto solve_chart = [&](MatrixTransferChart &chart) {
+    try {
+      setup_slim_data(chart);
+
+      chart.try_slim_solve(n_iterations);
+
+      if (chart.data) {
+        correct_map_surface_area_if_necessary(*chart.data);
+        transfer_uvs_back_to_native_part(chart, chart.data->V_o);
+      }
+
+      chart.free_slim_data();
+    }
+    catch (...) {
+      chart.succeeded = false;
+      chart.free_slim_data();
+    }
+  };
+
+#ifdef WITH_TBB
+  const int thread_limit = std::max(1, blender::BLI_system_thread_count() / 2);
+  const int concurrency = std::min<size_t>(charts.size(), thread_limit);
+  if (concurrency > 1) {
+    /* Nested face tasks share the arena without starting additional chart solves. */
+    tbb::task_arena arena(concurrency);
+    arena.execute([&] {
+      using namespace blender;
+      threading::parallel_for(IndexRange(charts.size()), 1, [&](const IndexRange range) {
+        for (const int64_t i : range) {
+          MatrixTransferChart &chart = charts[i];
+          threading::isolate_task([&] { solve_chart(chart); });
+        }
+      });
+    });
+    return;
+  }
+#endif
+
   for (MatrixTransferChart &chart : charts) {
-    setup_slim_data(chart);
-
-    chart.try_slim_solve(n_iterations);
-
-    correct_map_surface_area_if_necessary(*chart.data);
-    transfer_uvs_back_to_native_part(chart, chart.data->V_o);
-
-    chart.free_slim_data();
+    solve_chart(chart);
   }
 }
 

@@ -12,7 +12,9 @@
 #include <Eigen/Dense>
 #include <Eigen/Sparse>
 
+#include <array>
 #include <stdexcept>
+#include <vector>
 
 namespace slim {
 
@@ -76,8 +78,21 @@ struct SLIMData {
   int f_num;
   double proximal_p;
 
-  Eigen::VectorXd WGL_M;
+  struct FaceData {
+    /* Unique face degrees of freedom in ascending, blocked U/V order. */
+    std::array<int, 6> dofs;
+    int vertices_num;
+    /* Tangent gradient coefficients, indexed by basis axis then local vertex. */
+    std::array<std::array<double, 3>, 2> gradients;
+    /* Offsets into L, starting with the diagonal of each local column. */
+    std::array<int, 21> lower_offsets;
+  };
+
+  std::vector<FaceData> faces;
+  Eigen::SparseMatrix<double> L;
+  Eigen::SimplicialLDLT<Eigen::SparseMatrix<double>> solver;
   Eigen::VectorXd rhs;
+  Eigen::VectorXd face_energies;
   Eigen::MatrixXd Ri, Ji;
   Eigen::VectorXd W_11;
   Eigen::VectorXd W_12;
@@ -88,9 +103,7 @@ struct SLIMData {
   Eigen::VectorXd W_31;
   Eigen::VectorXd W_32;
   Eigen::VectorXd W_33;
-  Eigen::SparseMatrix<double> Dx, Dy, Dz;
   int f_n, v_n;
-  bool first_solve;
   bool has_pre_calc = false;
   int dim;
 };

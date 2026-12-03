@@ -179,10 +179,16 @@ void convex_border_parameterization(const Eigen::MatrixXi &f,
   abnd.setFromTriplets(bnd_triplet_vector.begin(), bnd_triplet_vector.end());
   abnd.makeCompressed();
 
+  Eigen::VectorXd diagonal(n_unknowns);
   for (int i = 0; i < n_unknowns; i++) {
-    double factor = aint.coeff(i, i);
-    aint.row(i) /= factor;
-    abnd.row(i) /= factor;
+    diagonal(i) = aint.coeff(i, i);
+  }
+  for (Eigen::SparseMatrix<double> *matrix : {&aint, &abnd}) {
+    for (int col = 0; col < matrix->outerSize(); col++) {
+      for (Eigen::SparseMatrix<double>::InnerIterator it(*matrix, col); it; ++it) {
+        it.valueRef() /= diagonal(it.row());
+      }
+    }
   }
 
   Eigen::SparseLU<Eigen::SparseMatrix<double>> solver;
