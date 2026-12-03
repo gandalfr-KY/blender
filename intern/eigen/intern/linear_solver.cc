@@ -30,6 +30,116 @@ using EigenSparseLDLT =
 using EigenVectorX = Eigen::VectorXd;
 using EigenTriplet = Eigen::Triplet<double>;
 
+struct SymmetricCSCSolver {
+  EigenSparseMatrix lower;
+  EigenSparseLDLT ldlt;
+  std::vector<double> upper_values;
+  EigenVectorX rhs, solution, residual, row_sums;
+};
+
+SymmetricCSCSolver *EIG_symmetric_csc_solver_new(const int size,
+                                                 const int *column_offsets,
+                                                 const int *row_indices)
+{
+  assert(size > 0);
+  auto solver = std::make_unique<SymmetricCSCSolver>();
+  solver->lower.resize(size, size);
+  solver->lower.reserve(column_offsets[size]);
+  for (int col = 0; col < size; col++) {
+    solver->lower.startVec(col);
+    for (int slot = column_offsets[col]; slot < column_offsets[col + 1]; slot++) {
+      solver->lower.insertBack(row_indices[slot], col) = 0.0;
+    }
+  }
+  solver->lower.finalize();
+  solver->ldlt.analyzePattern(solver->lower);
+  solver->upper_values.resize(column_offsets[size]);
+  solver->rhs.resize(size);
+  solver->solution.resize(size);
+  solver->residual.resize(size);
+  solver->row_sums.resize(size);
+  return solver.release();
+}
+
+void EIG_symmetric_csc_solver_delete(SymmetricCSCSolver *solver)
+{
+  delete solver;
+}
+
+void EIG_symmetric_csc_solver_begin_assembly(SymmetricCSCSolver *solver,
+                                             double **lower_values,
+                                             double **upper_values,
+                                             double **rhs)
+{
+  std::fill_n(solver->lower.valuePtr(), solver->lower.nonZeros(), 0.0);
+  std::fill(solver->upper_values.begin(), solver->upper_values.end(), 0.0);
+  solver->rhs.setZero();
+  *lower_values = solver->lower.valuePtr();
+  *upper_values = solver->upper_values.data();
+  *rhs = solver->rhs.data();
+}
+
+const double *EIG_symmetric_csc_solver_solve(SymmetricCSCSolver *solver)
+{
+  const EigenSparseMatrix &lower = solver->lower;
+  const EigenVectorX &rhs = solver->rhs;
+  const auto finite = [](double value) { return std::isfinite(value); };
+  if (!std::all_of(lower.valuePtr(), lower.valuePtr() + lower.nonZeros(), finite) ||
+      !std::all_of(solver->upper_values.begin(), solver->upper_values.end(), finite) ||
+      !rhs.allFinite())
+  {
+    return nullptr;
+  }
+
+  solver->ldlt.factorize(lower);
+  if (solver->ldlt.info() != Eigen::Success) {
+    return nullptr;
+  }
+  const EigenVectorX &pivots = solver->ldlt.vectorD();
+  const double d_min = pivots.minCoeff();
+  const double d_max = pivots.maxCoeff();
+  if (!pivots.allFinite() || !(d_max > 0.0 && d_min > 1e-12 * d_max)) {
+    return nullptr;
+  }
+
+  EigenVectorX &solution = solver->solution;
+  solution = solver->ldlt.solve(rhs);
+  if (solver->ldlt.info() != Eigen::Success || !solution.allFinite()) {
+    return nullptr;
+  }
+
+  /* Check the original two-sided matrix. Independently assembled upper entries can differ
+   * from their lower counterparts due to rounding. */
+  EigenVectorX &residual = solver->residual;
+  EigenVectorX &row_sums = solver->row_sums;
+  residual = -rhs;
+  row_sums.setZero();
+  for (int col = 0; col < lower.cols(); col++) {
+    for (int slot = lower.outerIndexPtr()[col]; slot < lower.outerIndexPtr()[col + 1]; slot++) {
+      const int row = lower.innerIndexPtr()[slot];
+      const double lower_value = lower.valuePtr()[slot];
+      residual[row] += lower_value * solution[col];
+      row_sums[row] += std::abs(lower_value);
+      if (row != col) {
+        const double upper_value = solver->upper_values[slot];
+        residual[col] += upper_value * solution[row];
+        row_sums[col] += std::abs(upper_value);
+      }
+    }
+  }
+  const double rhs_norm = rhs.lpNorm<Eigen::Infinity>();
+  const double matrix_norm = row_sums.maxCoeff();
+  const double sol_norm = solution.lpNorm<Eigen::Infinity>();
+  const double scale = std::max(rhs_norm, matrix_norm * sol_norm);
+  const double res_norm = residual.lpNorm<Eigen::Infinity>();
+  if (!residual.allFinite() || !std::isfinite(scale) ||
+      (scale == 0.0 ? res_norm > 0.0 : res_norm > 1e-7 * scale))
+  {
+    return nullptr;
+  }
+  return solution.data();
+}
+
 /* Linear Solver data structure */
 
 struct LinearSolver {

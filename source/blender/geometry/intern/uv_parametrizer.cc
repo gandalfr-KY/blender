@@ -6,10 +6,11 @@
  * \ingroup eduv
  */
 
+#include <array>
 #include <bit>
 #include <cstring>
-#include <memory>
 #include <functional>
+#include <memory>
 #include <vector>
 
 #include "GEO_uv_parametrizer.hh"
@@ -2382,12 +2383,18 @@ static void p_chart_simplify(PChart *chart)
 
 #define ABF_MAX_ITER 20
 
+struct PAbfWheelProducts {
+  /* Products for the next and next-next angles of this wheel corner. */
+  float left, right;
+};
+
 struct PAbfSystem {
   int ninterior, nfaces, nangles;
   float *alpha, *beta, *sine, *cosine, *weight;
   float *bAlpha, *bTriangle, *bInterior;
   float *lambdaTriangle, *lambdaPlanar, *lambdaLength;
   float (*J2dt)[3], *bstar, *dstar;
+  Array<PAbfWheelProducts> wheel_derivatives;
 };
 
 static void p_abf_setup_system(PAbfSystem *sys)
@@ -2448,41 +2455,45 @@ static void p_abf_compute_sines(PAbfSystem *sys)
   }
 }
 
-static float p_abf_compute_sin_product(PAbfSystem *sys, PVert *v, int aid)
+static void p_abf_compute_wheel_products(PAbfSystem *sys, PChart *chart)
 {
-  PEdge *e, *e1, *e2;
-  float sin1, sin2;
-
-  sin1 = sin2 = 1.0;
-
-  e = v->edge;
-  do {
-    e1 = e->next;
-    e2 = e->next->next;
-
-    if (aid == e1->u.id) {
-      /* we are computing a derivative for this angle,
-       * so we use cos and drop the other part */
-      sin1 *= sys->cosine[e1->u.id];
-      sin2 = 0.0;
-    }
-    else {
-      sin1 *= sys->sine[e1->u.id];
+  for (PVert *v = chart->verts; v; v = v->nextlink) {
+    if (!(v->flag & PVERT_INTERIOR)) {
+      continue;
     }
 
-    if (aid == e2->u.id) {
-      /* see above */
-      sin1 = 0.0;
-      sin2 *= sys->cosine[e2->u.id];
-    }
-    else {
-      sin2 *= sys->sine[e2->u.id];
-    }
+    float gplanar = -2 * M_PI;
+    PAbfWheelProducts prefix{1.0f, 1.0f};
+    PEdge *e = v->edge;
+    PEdge *last;
+    do {
+      const int left = e->next->u.id, right = e->next->next->u.id;
+      sys->wheel_derivatives[e->u.id] = prefix;
+      prefix.left *= sys->sine[left];
+      prefix.right *= sys->sine[right];
+      gplanar += sys->alpha[e->u.id];
+      last = e;
+      e = p_wheel_edge_next(e);
+    } while (e && e != v->edge);
 
-    e = e->next->next->pair;
-  } while (e && (e != v->edge));
+    sys->bInterior[v->u.id] = -gplanar;
+    sys->bInterior[sys->ninterior + v->u.id] = -(prefix.left - prefix.right);
 
-  return (sin1 - sin2);
+    /* Replace each prefix in place with the signed derivative for that corner. Multiplying
+     * by the suffix excludes its own sine, even when that sine is zero. */
+    PAbfWheelProducts suffix{1.0f, 1.0f};
+    for (e = last;; e = p_wheel_edge_prev(e)) {
+      const int left = e->next->u.id, right = e->next->next->u.id;
+      PAbfWheelProducts &products = sys->wheel_derivatives[e->u.id];
+      products.left = (products.left * suffix.left) * sys->cosine[left];
+      products.right = -(products.right * suffix.right) * sys->cosine[right];
+      suffix.left *= sys->sine[left];
+      suffix.right *= sys->sine[right];
+      if (e == v->edge) {
+        break;
+      }
+    }
+  }
 }
 
 static float p_abf_compute_grad_alpha(PAbfSystem *sys, PFace *f, PEdge *e)
@@ -2498,12 +2509,12 @@ static float p_abf_compute_grad_alpha(PAbfSystem *sys, PFace *f, PEdge *e)
   }
 
   if (v1->flag & PVERT_INTERIOR) {
-    float product = p_abf_compute_sin_product(sys, v1, e->u.id);
+    float product = sys->wheel_derivatives[e->next->u.id].right;
     deriv += sys->lambdaLength[v1->u.id] * product;
   }
 
   if (v2->flag & PVERT_INTERIOR) {
-    float product = p_abf_compute_sin_product(sys, v2, e->u.id);
+    float product = sys->wheel_derivatives[e->next->next->u.id].left;
     deriv += sys->lambdaLength[v2->u.id] * product;
   }
 
@@ -2513,9 +2524,10 @@ static float p_abf_compute_grad_alpha(PAbfSystem *sys, PFace *f, PEdge *e)
 static float p_abf_compute_gradient(PAbfSystem *sys, PChart *chart)
 {
   PFace *f;
-  PEdge *e;
   PVert *v;
   float norm = 0.0;
+
+  p_abf_compute_wheel_products(sys, chart);
 
   for (f = chart->faces; f; f = f->nextlink) {
     PEdge *e1 = f->edge, *e2 = e1->next, *e3 = e2->next;
@@ -2538,19 +2550,9 @@ static float p_abf_compute_gradient(PAbfSystem *sys, PChart *chart)
 
   for (v = chart->verts; v; v = v->nextlink) {
     if (v->flag & PVERT_INTERIOR) {
-      float gplanar = -2 * M_PI, glength;
-
-      e = v->edge;
-      do {
-        gplanar += sys->alpha[e->u.id];
-        e = e->next->next->pair;
-      } while (e && (e != v->edge));
-
-      sys->bInterior[v->u.id] = -gplanar;
+      const float gplanar = -sys->bInterior[v->u.id];
+      const float glength = -sys->bInterior[sys->ninterior + v->u.id];
       norm += gplanar * gplanar;
-
-      glength = p_abf_compute_sin_product(sys, v, -1);
-      sys->bInterior[sys->ninterior + v->u.id] = -glength;
       norm += glength * glength;
     }
   }
@@ -2569,20 +2571,98 @@ static void p_abf_adjust_alpha(PAbfSystem *sys,
   sys->alpha[id] = clamp_f(alpha, 0.0f, float(M_PI));
 }
 
-static bool p_abf_matrix_invert(PAbfSystem *sys, PChart *chart, LinearSolver *context)
+struct PAbfFaceScatter {
+  int offsets[6][6];
+};
+
+using PAbfSymmetricSolver =
+    std::unique_ptr<SymmetricCSCSolver, decltype(&EIG_symmetric_csc_solver_delete)>;
+using PAbfLUSolver = std::unique_ptr<LinearSolver, decltype(&EIG_linear_solver_delete)>;
+
+static std::array<int, 6> p_abf_face_variables(const PFace &face, const int ninterior)
 {
-  int ninterior = sys->ninterior;
-  int nvar = 2 * ninterior;
-  EIG_linear_solver_reset_matrix(context);
+  std::array<int, 6> variables;
+  const PEdge *e = face.edge;
+  for (int i = 0; i < 3; i++, e = e->next) {
+    const PVert &v = *e->vert;
+    const bool interior = v.flag & PVERT_INTERIOR;
+    variables[i] = interior ? v.u.id : -1;
+    variables[i + 3] = interior ? ninterior + v.u.id : -1;
+  }
+  return variables;
+}
+
+static PAbfSymmetricSolver p_abf_setup_matrix(const PAbfSystem &sys,
+                                              const PChart &chart,
+                                              MutableSpan<PAbfFaceScatter> face_scatter)
+{
+  const int size = 2 * sys.ninterior;
+  Array<int> column_offsets(size + 1);
+  Vector<int> row_indices;
+  {
+    Array<Vector<int>> column_rows(size);
+    for (const PFace *f = chart.faces; f; f = f->nextlink) {
+      const auto variables = p_abf_face_variables(*f, sys.ninterior);
+      for (const int col : variables) {
+        if (col < 0) {
+          continue;
+        }
+        for (const int row : variables) {
+          if (row >= col) {
+            column_rows[col].append(row);
+          }
+        }
+      }
+    }
+
+    for (const int col : IndexRange(size)) {
+      Vector<int> &rows = column_rows[col];
+      std::sort(rows.begin(), rows.end());
+      column_offsets[col] = row_indices.size();
+      const int *unique_end = std::unique(rows.begin(), rows.end());
+      row_indices.extend(Span<int>(rows.data(), unique_end - rows.begin()));
+    }
+  }
+  column_offsets[size] = row_indices.size();
+
+  for (const PFace *f = chart.faces; f; f = f->nextlink) {
+    const auto variables = p_abf_face_variables(*f, sys.ninterior);
+    PAbfFaceScatter &scatter = face_scatter[f->u.id];
+    for (int i = 0; i < 6; i++) {
+      for (int j = 0; j < 6; j++) {
+        const int row = std::max(variables[i], variables[j]);
+        const int col = std::min(variables[i], variables[j]);
+        if (col >= 0) {
+          const int *begin = row_indices.data() + column_offsets[col];
+          const int *end = row_indices.data() + column_offsets[col + 1];
+          scatter.offsets[i][j] = std::lower_bound(begin, end, row) - row_indices.data();
+        }
+      }
+    }
+  }
+
+  return PAbfSymmetricSolver(
+      EIG_symmetric_csc_solver_new(size, column_offsets.data(), row_indices.data()),
+      EIG_symmetric_csc_solver_delete);
+}
+
+template<typename AddRHS, typename AddMatrix>
+static void p_abf_assemble_system(PAbfSystem *sys,
+                                  PChart *chart,
+                                  const AddRHS &add_rhs,
+                                  const AddMatrix &add_matrix)
+{
+  const int ninterior = sys->ninterior;
+  const int nvar = 2 * ninterior;
 
   for (int i = 0; i < nvar; i++) {
-    EIG_linear_solver_right_hand_side_add(context, 0, i, sys->bInterior[i]);
+    add_rhs(i, sys->bInterior[i]);
   }
 
   for (PFace *f = chart->faces; f; f = f->nextlink) {
     float wi1, wi2, wi3, b, si, beta[3], j2[3][3], W[3][3];
     float row1[6], row2[6], row3[6];
-    int vid[6];
+    const auto vid = p_abf_face_variables(*f, ninterior);
     PEdge *e1 = f->edge, *e2 = e1->next, *e3 = e2->next;
     PVert *v1 = e1->vert, *v2 = e2->vert, *v3 = e3->vert;
 
@@ -2619,19 +2699,13 @@ static bool p_abf_matrix_invert(PAbfSystem *sys, PChart *chart, LinearSolver *co
     W[2][1] = si;
     W[2][2] = si - sys->weight[e3->u.id];
 
-    vid[0] = vid[1] = vid[2] = vid[3] = vid[4] = vid[5] = -1;
-
     if (v1->flag & PVERT_INTERIOR) {
-      vid[0] = v1->u.id;
-      vid[3] = ninterior + v1->u.id;
-
       sys->J2dt[e1->u.id][0] = j2[0][0] = 1.0f * wi1;
-      sys->J2dt[e2->u.id][0] = j2[1][0] = p_abf_compute_sin_product(sys, v1, e2->u.id) * wi2;
-      sys->J2dt[e3->u.id][0] = j2[2][0] = p_abf_compute_sin_product(sys, v1, e3->u.id) * wi3;
+      sys->J2dt[e2->u.id][0] = j2[1][0] = sys->wheel_derivatives[e1->u.id].left * wi2;
+      sys->J2dt[e3->u.id][0] = j2[2][0] = sys->wheel_derivatives[e1->u.id].right * wi3;
 
-      EIG_linear_solver_right_hand_side_add(context, 0, v1->u.id, j2[0][0] * beta[0]);
-      EIG_linear_solver_right_hand_side_add(
-          context, 0, ninterior + v1->u.id, j2[1][0] * beta[1] + j2[2][0] * beta[2]);
+      add_rhs(vid[0], j2[0][0] * beta[0]);
+      add_rhs(vid[3], j2[1][0] * beta[1] + j2[2][0] * beta[2]);
 
       row1[0] = j2[0][0] * W[0][0];
       row2[0] = j2[0][0] * W[1][0];
@@ -2643,16 +2717,12 @@ static bool p_abf_matrix_invert(PAbfSystem *sys, PChart *chart, LinearSolver *co
     }
 
     if (v2->flag & PVERT_INTERIOR) {
-      vid[1] = v2->u.id;
-      vid[4] = ninterior + v2->u.id;
-
-      sys->J2dt[e1->u.id][1] = j2[0][1] = p_abf_compute_sin_product(sys, v2, e1->u.id) * wi1;
+      sys->J2dt[e1->u.id][1] = j2[0][1] = sys->wheel_derivatives[e2->u.id].right * wi1;
       sys->J2dt[e2->u.id][1] = j2[1][1] = 1.0f * wi2;
-      sys->J2dt[e3->u.id][1] = j2[2][1] = p_abf_compute_sin_product(sys, v2, e3->u.id) * wi3;
+      sys->J2dt[e3->u.id][1] = j2[2][1] = sys->wheel_derivatives[e2->u.id].left * wi3;
 
-      EIG_linear_solver_right_hand_side_add(context, 0, v2->u.id, j2[1][1] * beta[1]);
-      EIG_linear_solver_right_hand_side_add(
-          context, 0, ninterior + v2->u.id, j2[0][1] * beta[0] + j2[2][1] * beta[2]);
+      add_rhs(vid[1], j2[1][1] * beta[1]);
+      add_rhs(vid[4], j2[0][1] * beta[0] + j2[2][1] * beta[2]);
 
       row1[1] = j2[1][1] * W[0][1];
       row2[1] = j2[1][1] * W[1][1];
@@ -2664,16 +2734,12 @@ static bool p_abf_matrix_invert(PAbfSystem *sys, PChart *chart, LinearSolver *co
     }
 
     if (v3->flag & PVERT_INTERIOR) {
-      vid[2] = v3->u.id;
-      vid[5] = ninterior + v3->u.id;
-
-      sys->J2dt[e1->u.id][2] = j2[0][2] = p_abf_compute_sin_product(sys, v3, e1->u.id) * wi1;
-      sys->J2dt[e2->u.id][2] = j2[1][2] = p_abf_compute_sin_product(sys, v3, e2->u.id) * wi2;
+      sys->J2dt[e1->u.id][2] = j2[0][2] = sys->wheel_derivatives[e3->u.id].left * wi1;
+      sys->J2dt[e2->u.id][2] = j2[1][2] = sys->wheel_derivatives[e3->u.id].right * wi2;
       sys->J2dt[e3->u.id][2] = j2[2][2] = 1.0f * wi3;
 
-      EIG_linear_solver_right_hand_side_add(context, 0, v3->u.id, j2[2][2] * beta[2]);
-      EIG_linear_solver_right_hand_side_add(
-          context, 0, ninterior + v3->u.id, j2[0][2] * beta[0] + j2[1][2] * beta[1]);
+      add_rhs(vid[2], j2[2][2] * beta[2]);
+      add_rhs(vid[5], j2[0][2] * beta[0] + j2[1][2] * beta[1]);
 
       row1[2] = j2[2][2] * W[0][2];
       row2[2] = j2[2][2] * W[1][2];
@@ -2685,12 +2751,11 @@ static bool p_abf_matrix_invert(PAbfSystem *sys, PChart *chart, LinearSolver *co
     }
 
     for (int i = 0; i < 3; i++) {
-      int r = vid[i];
-
-      if (r == -1) {
+      if (vid[i] == -1) {
         continue;
       }
 
+      const int row_for_angle[3] = {i == 0 ? i : i + 3, i == 1 ? i : i + 3, i == 2 ? i : i + 3};
       for (int j = 0; j < 6; j++) {
         int c = vid[j];
 
@@ -2698,82 +2763,132 @@ static bool p_abf_matrix_invert(PAbfSystem *sys, PChart *chart, LinearSolver *co
           continue;
         }
 
-        if (i == 0) {
-          EIG_linear_solver_matrix_add(context, r, c, j2[0][i] * row1[j]);
-        }
-        else {
-          EIG_linear_solver_matrix_add(context, r + ninterior, c, j2[0][i] * row1[j]);
-        }
-
-        if (i == 1) {
-          EIG_linear_solver_matrix_add(context, r, c, j2[1][i] * row2[j]);
-        }
-        else {
-          EIG_linear_solver_matrix_add(context, r + ninterior, c, j2[1][i] * row2[j]);
-        }
-
-        if (i == 2) {
-          EIG_linear_solver_matrix_add(context, r, c, j2[2][i] * row3[j]);
-        }
-        else {
-          EIG_linear_solver_matrix_add(context, r + ninterior, c, j2[2][i] * row3[j]);
-        }
+        add_matrix(f->u.id, row_for_angle[0], j, vid[row_for_angle[0]], c, j2[0][i] * row1[j]);
+        add_matrix(f->u.id, row_for_angle[1], j, vid[row_for_angle[1]], c, j2[1][i] * row2[j]);
+        add_matrix(f->u.id, row_for_angle[2], j, vid[row_for_angle[2]], c, j2[2][i] * row3[j]);
       }
     }
   }
+}
 
-  bool success = EIG_linear_solver_solve(context);
+static bool p_abf_matrix_invert(PAbfSystem *sys,
+                                PChart *chart,
+                                SymmetricCSCSolver *symmetric_solver,
+                                Span<PAbfFaceScatter> face_scatter,
+                                PAbfLUSolver &fallback)
+{
+  const int ninterior = sys->ninterior;
+  double *lower, *upper, *rhs;
+  EIG_symmetric_csc_solver_begin_assembly(symmetric_solver, &lower, &upper, &rhs);
+  p_abf_assemble_system(
+      sys,
+      chart,
+      [&](int row, double value) { rhs[row] -= value; },
+      [&](int face, int i, int j, int row, int col, double value) {
+        double *values = row >= col ? lower : upper;
+        values[face_scatter[face].offsets[i][j]] -= value;
+      });
 
-  if (success) {
-    for (PFace *f = chart->faces; f; f = f->nextlink) {
-      float pre[3];
-      PEdge *e1 = f->edge, *e2 = e1->next, *e3 = e2->next;
-      PVert *v1 = e1->vert, *v2 = e2->vert, *v3 = e3->vert;
-
-      pre[0] = pre[1] = pre[2] = 0.0f;
-
-      if (v1->flag & PVERT_INTERIOR) {
-        float x = EIG_linear_solver_variable_get(context, 0, v1->u.id);
-        float x2 = EIG_linear_solver_variable_get(context, 0, ninterior + v1->u.id);
-        pre[0] += sys->J2dt[e1->u.id][0] * x;
-        pre[1] += sys->J2dt[e2->u.id][0] * x2;
-        pre[2] += sys->J2dt[e3->u.id][0] * x2;
-      }
-
-      if (v2->flag & PVERT_INTERIOR) {
-        float x = EIG_linear_solver_variable_get(context, 0, v2->u.id);
-        float x2 = EIG_linear_solver_variable_get(context, 0, ninterior + v2->u.id);
-        pre[0] += sys->J2dt[e1->u.id][1] * x2;
-        pre[1] += sys->J2dt[e2->u.id][1] * x;
-        pre[2] += sys->J2dt[e3->u.id][1] * x2;
-      }
-
-      if (v3->flag & PVERT_INTERIOR) {
-        float x = EIG_linear_solver_variable_get(context, 0, v3->u.id);
-        float x2 = EIG_linear_solver_variable_get(context, 0, ninterior + v3->u.id);
-        pre[0] += sys->J2dt[e1->u.id][2] * x2;
-        pre[1] += sys->J2dt[e2->u.id][2] * x2;
-        pre[2] += sys->J2dt[e3->u.id][2] * x;
-      }
-
-      float dlambda1 = pre[0] + pre[1] + pre[2];
-      dlambda1 = sys->dstar[f->u.id] * (sys->bstar[f->u.id] - dlambda1);
-
-      sys->lambdaTriangle[f->u.id] += dlambda1;
-
-      p_abf_adjust_alpha(sys, e1->u.id, dlambda1, pre[0]);
-      p_abf_adjust_alpha(sys, e2->u.id, dlambda1, pre[1]);
-      p_abf_adjust_alpha(sys, e3->u.id, dlambda1, pre[2]);
+  const double *solution = EIG_symmetric_csc_solver_solve(symmetric_solver);
+  if (!solution) {
+    if (!fallback) {
+      fallback.reset(EIG_linear_solver_new(0, 2 * ninterior, 1));
     }
-
-    for (int i = 0; i < ninterior; i++) {
-      sys->lambdaPlanar[i] += float(EIG_linear_solver_variable_get(context, 0, i));
-      sys->lambdaLength[i] += float(EIG_linear_solver_variable_get(context, 0, ninterior + i));
+    else {
+      EIG_linear_solver_reset_matrix(fallback.get());
+    }
+    p_abf_assemble_system(
+        sys,
+        chart,
+        [&](int row, double value) {
+          EIG_linear_solver_right_hand_side_add(fallback.get(), 0, row, value);
+        },
+        [&](int, int, int, int row, int col, double value) {
+          EIG_linear_solver_matrix_add(fallback.get(), row, col, value);
+        });
+    if (!EIG_linear_solver_solve(fallback.get())) {
+      return false;
     }
   }
 
+  const auto get_solution = [&](int i) {
+    return float(solution ? solution[i] : EIG_linear_solver_variable_get(fallback.get(), 0, i));
+  };
 
-  return success;
+  for (PFace *f = chart->faces; f; f = f->nextlink) {
+    float pre[3];
+    PEdge *e1 = f->edge, *e2 = e1->next, *e3 = e2->next;
+    PVert *v1 = e1->vert, *v2 = e2->vert, *v3 = e3->vert;
+
+    pre[0] = pre[1] = pre[2] = 0.0f;
+
+    if (v1->flag & PVERT_INTERIOR) {
+      float x = get_solution(v1->u.id);
+      float x2 = get_solution(ninterior + v1->u.id);
+      pre[0] += sys->J2dt[e1->u.id][0] * x;
+      pre[1] += sys->J2dt[e2->u.id][0] * x2;
+      pre[2] += sys->J2dt[e3->u.id][0] * x2;
+    }
+
+    if (v2->flag & PVERT_INTERIOR) {
+      float x = get_solution(v2->u.id);
+      float x2 = get_solution(ninterior + v2->u.id);
+      pre[0] += sys->J2dt[e1->u.id][1] * x2;
+      pre[1] += sys->J2dt[e2->u.id][1] * x;
+      pre[2] += sys->J2dt[e3->u.id][1] * x2;
+    }
+
+    if (v3->flag & PVERT_INTERIOR) {
+      float x = get_solution(v3->u.id);
+      float x2 = get_solution(ninterior + v3->u.id);
+      pre[0] += sys->J2dt[e1->u.id][2] * x2;
+      pre[1] += sys->J2dt[e2->u.id][2] * x2;
+      pre[2] += sys->J2dt[e3->u.id][2] * x;
+    }
+
+    float dlambda1 = pre[0] + pre[1] + pre[2];
+    dlambda1 = sys->dstar[f->u.id] * (sys->bstar[f->u.id] - dlambda1);
+
+    sys->lambdaTriangle[f->u.id] += dlambda1;
+
+    p_abf_adjust_alpha(sys, e1->u.id, dlambda1, pre[0]);
+    p_abf_adjust_alpha(sys, e2->u.id, dlambda1, pre[1]);
+    p_abf_adjust_alpha(sys, e3->u.id, dlambda1, pre[2]);
+  }
+
+  for (int i = 0; i < ninterior; i++) {
+    sys->lambdaPlanar[i] += get_solution(i);
+    sys->lambdaLength[i] += get_solution(ninterior + i);
+  }
+
+  return true;
+}
+
+static bool p_abf_newton_solve(PAbfSystem *sys, PChart *chart, const float limit)
+{
+  sys->wheel_derivatives.reinitialize(sys->nangles);
+  p_abf_compute_sines(sys);
+  if (p_abf_compute_gradient(sys, chart) < limit) {
+    return true;
+  }
+
+  Array<PAbfFaceScatter> face_scatter(sys->nfaces);
+  const PAbfSymmetricSolver symmetric_solver = p_abf_setup_matrix(*sys, *chart, face_scatter);
+  PAbfLUSolver fallback(nullptr, EIG_linear_solver_delete);
+
+  for (int i = 0; i < ABF_MAX_ITER; i++) {
+    if (i != 0 && p_abf_compute_gradient(sys, chart) < limit) {
+      return true;
+    }
+    if (!p_abf_matrix_invert(sys, chart, symmetric_solver.get(), face_scatter, fallback)) {
+      param_warning("ABF failed to invert matrix");
+      return false;
+    }
+    p_abf_compute_sines(sys);
+  }
+
+  param_warning("ABF maximum iterations reached");
+  return false;
 }
 
 static bool p_chart_abf_solve(PChart *chart)
@@ -2782,8 +2897,7 @@ static bool p_chart_abf_solve(PChart *chart)
   PFace *f;
   PEdge *e, *e1, *e2, *e3;
   PAbfSystem sys;
-  int i;
-  float /* lastnorm, */ /* UNUSED */ limit = (chart->nfaces > 100) ? 1.0f : 0.001f;
+  const float limit = (chart->nfaces > 100) ? 1.0f : 0.001f;
 
   /* setup id's */
   sys.ninterior = sys.nfaces = sys.nangles = 0;
@@ -2850,37 +2964,9 @@ static bool p_chart_abf_solve(PChart *chart)
     }
   }
 
-  if (sys.ninterior > 0) {
-    p_abf_compute_sines(&sys);
-
-    const std::unique_ptr<LinearSolver, decltype(&EIG_linear_solver_delete)> context(
-        EIG_linear_solver_new(0, 2 * sys.ninterior, 1), EIG_linear_solver_delete);
-    /* iteration */
-    // lastnorm = 1e10; /* UNUSED. */
-
-    for (i = 0; i < ABF_MAX_ITER; i++) {
-      float norm = p_abf_compute_gradient(&sys, chart);
-
-      // lastnorm = norm; /* UNUSED. */
-
-      if (norm < limit) {
-        break;
-      }
-
-      if (!p_abf_matrix_invert(&sys, chart, context.get())) {
-        param_warning("ABF failed to invert matrix");
-        p_abf_free_system(&sys);
-        return false;
-      }
-
-      p_abf_compute_sines(&sys);
-    }
-
-    if (i == ABF_MAX_ITER) {
-      param_warning("ABF maximum iterations reached");
-      p_abf_free_system(&sys);
-      return false;
-    }
+  if (sys.ninterior > 0 && !p_abf_newton_solve(&sys, chart, limit)) {
+    p_abf_free_system(&sys);
+    return false;
   }
 
   chart->abf_alpha = MEM_dupalloc(sys.alpha);
@@ -5094,13 +5180,10 @@ static void slim_allocate_matrices(const PChart *chart, slim::MatrixTransferChar
 /**
  * Transfer edges and edge lengths.
  */
-static void slim_transfer_edges(PChart *chart, slim::MatrixTransferChart *mt_chart)
+static void slim_transfer_edges(PChart *chart, PEdge *outer, slim::MatrixTransferChart *mt_chart)
 {
   std::vector<int> &E = mt_chart->e_matrices;
   std::vector<double> &EL = mt_chart->el_vectors;
-
-  PEdge *outer;
-  p_chart_boundaries(chart, &outer);
 
   PEdge *be = outer;
   int eid = 0;
@@ -5145,7 +5228,7 @@ static void slim_transfer_edges(PChart *chart, slim::MatrixTransferChart *mt_cha
  */
 static void slim_transfer_vertices(const PChart *chart,
                                    slim::MatrixTransferChart *mt_chart,
-                                   slim::MatrixTransfer *mt)
+                                   const slim::MatrixTransfer *mt)
 {
   int r = mt_chart->verts_num;
   std::vector<double> &v_mat = mt_chart->v_matrices;
@@ -5190,6 +5273,7 @@ static void slim_transfer_vertices(const PChart *chart,
  * Transfer boundary vertices.
  */
 static void slim_transfer_boundary_vertices(PChart *chart,
+                                            PEdge *outer,
                                             slim::MatrixTransferChart *mt_chart,
                                             const slim::MatrixTransfer *mt)
 {
@@ -5201,10 +5285,7 @@ static void slim_transfer_boundary_vertices(PChart *chart,
     v->on_boundary_flag = false;
   }
 
-  /* Find vertices on boundary and save into vector B */
-  PEdge *outer;
-  p_chart_boundaries(chart, &outer);
-
+  /* Save vertices on the outer boundary into vector B. */
   PEdge *be = outer;
   int vid = 0;
 
@@ -5258,7 +5339,7 @@ static void slim_convert_blender(ParamHandle *phandle,
 
   mt->charts.resize(phandle->ncharts);
 
-  for (int i = 0; i < phandle->ncharts; i++) {
+  p_chart_parallel_for(*phandle, p_chart_worker_count(*phandle), [&](const int i) {
     PChart *chart = phandle->charts[i];
     if (use_original_bounds) {
       p_chart_orig_bounds_init(chart);
@@ -5266,6 +5347,14 @@ static void slim_convert_blender(ParamHandle *phandle,
     slim::MatrixTransferChart *mt_chart = &mt->charts[i];
 
     p_chart_correct_degenerate_triangles(chart, SLIM_CORR_MIN_AREA, SLIM_CORR_MIN_ANGLE);
+
+    /* UV topology can retain closed charts. Boundary transfer requires an outer edge. */
+    PEdge *outer;
+    p_chart_boundaries(chart, &outer);
+    if (!outer) {
+      mt_chart->succeeded = false;
+      return;
+    }
 
     mt_chart->succeeded = true;
     mt_chart->pinned_vertices_num = 0;
@@ -5275,9 +5364,9 @@ static void slim_convert_blender(ParamHandle *phandle,
     slim_allocate_matrices(chart, mt_chart);
 
     /* For each chart, fill up matrices. */
-    slim_transfer_boundary_vertices(chart, mt_chart, mt);
+    slim_transfer_boundary_vertices(chart, outer, mt_chart, mt);
     slim_transfer_vertices(chart, mt_chart, mt);
-    slim_transfer_edges(chart, mt_chart);
+    slim_transfer_edges(chart, outer, mt_chart);
     slim_transfer_faces(chart, mt_chart);
 
     mt_chart->pp_matrices.resize(mt_chart->pinned_vertices_num * 2);
@@ -5291,17 +5380,17 @@ static void slim_convert_blender(ParamHandle *phandle,
 
     mt_chart->e_matrices.resize((mt_chart->edges_num + mt_chart->boundary_vertices_num) * 2);
     mt_chart->e_matrices.shrink_to_fit();
-  }
+  });
 }
 
 static void slim_transfer_data_to_slim(ParamHandle *phandle,
                                        const ParamSlimOptions *slim_options,
                                        const bool use_original_bounds)
 {
-  slim::MatrixTransfer *mt = slim_matrix_transfer(slim_options);
+  std::unique_ptr<slim::MatrixTransfer> mt(slim_matrix_transfer(slim_options));
 
-  slim_convert_blender(phandle, mt, use_original_bounds);
-  phandle->slim_mt = mt;
+  slim_convert_blender(phandle, mt.get(), use_original_bounds);
+  phandle->slim_mt = mt.release();
 }
 
 /**
@@ -5452,7 +5541,7 @@ void uv_parametrizer_slim_live_begin(ParamHandle *phandle, const ParamSlimOption
     }
   }
 
-  for (int i = 0; i < phandle->ncharts; i++) {
+  p_chart_parallel_for(*phandle, p_chart_worker_count(*phandle), [&](const int i) {
     PChart *chart = phandle->charts[i];
     slim::MatrixTransferChart &mt_chart = mt->charts[i];
 
@@ -5471,14 +5560,21 @@ void uv_parametrizer_slim_live_begin(ParamHandle *phandle, const ParamSlimOption
       }
     }
 
-    if (!select || !deselect) {
+    if (!select || !deselect || mt_chart.boundary_vertices_num == 0) {
       chart->skip_flush = true;
       mt_chart.succeeded = false;
-      continue;
+      return;
     }
 
-    mt->setup_slim_data(mt_chart);
-  }
+    try {
+      mt->setup_slim_data(mt_chart);
+    }
+    catch (...) {
+      chart->skip_flush = true;
+      mt_chart.succeeded = false;
+      mt_chart.free_slim_data();
+    }
+  });
 #else
   UNUSED_VARS(phandle, slim_options);
 #endif /* !WITH_UV_SLIM */
@@ -5508,18 +5604,24 @@ void uv_parametrizer_slim_live_solve_iteration(ParamHandle *phandle)
   slim::MatrixTransfer *mt = phandle->slim_mt;
 
   /* Do one iteration and transfer UVs */
-  for (int i = 0; i < phandle->ncharts; i++) {
+  p_chart_parallel_for(*phandle, p_chart_worker_count(*phandle), [&](const int i) {
     PChart *chart = phandle->charts[i];
     slim::MatrixTransferChart &mt_chart = mt->charts[i];
 
     if (!mt_chart.data) {
-      continue;
+      return;
     }
 
-    slim_get_pinned_vertex_data(phandle, chart, mt_chart, mt->pinned_vertex_data);
+    slim::PinnedVertexData local_pinned_data;
+    slim_get_pinned_vertex_data(phandle, chart, mt_chart, local_pinned_data);
 
-    mt->parametrize_live(mt_chart, mt->pinned_vertex_data);
-  }
+    try {
+      mt->parametrize_live(mt_chart, local_pinned_data);
+    }
+    catch (...) {
+      mt_chart.succeeded = false;
+    }
+  });
 
   /* Assign new UVs back to each vertex. */
   const bool live = true;

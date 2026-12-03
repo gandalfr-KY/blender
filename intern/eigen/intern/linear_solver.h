@@ -52,6 +52,30 @@ bool EIG_linear_solver_solve(LinearSolver *solver);
 
 void EIG_linear_solver_print_matrix(LinearSolver *solver);
 
+struct SymmetricCSCSolver;
+
+/**
+ * Analyze a fixed, sorted lower-triangular CSC pattern for a positive definite solve.
+ * The solver copies the pattern. Size must be positive.
+ */
+SymmetricCSCSolver *EIG_symmetric_csc_solver_new(int size,
+                                                 const int *column_offsets,
+                                                 const int *row_indices);
+void EIG_symmetric_csc_solver_delete(SymmetricCSCSolver *solver);
+
+/**
+ * Clear and expose the numeric buffers. For the residual check, each original upper-triangle
+ * coefficient uses the CSC slot of its transpose in upper_values. Diagonal entries use
+ * lower_values only.
+ */
+void EIG_symmetric_csc_solver_begin_assembly(SymmetricCSCSolver *solver,
+                                             double **lower_values,
+                                             double **upper_values,
+                                             double **rhs);
+
+/** Return a solver-owned solution, or nullptr if factorization or validation fails. */
+const double *EIG_symmetric_csc_solver_solve(SymmetricCSCSolver *solver);
+
 #ifdef __cplusplus
 }
 #endif
