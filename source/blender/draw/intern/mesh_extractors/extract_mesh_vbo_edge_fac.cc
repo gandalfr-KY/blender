@@ -48,49 +48,40 @@ static void extract_edge_factor_mesh(const MeshRenderData &mr, MutableSpan<float
   const Span<float3> face_normals = mr.face_normals;
   const BitSpan optimal_display_edges = mr.mesh->runtime->subsurf_optimal_display_edges;
 
-  Array<int8_t> edge_face_count(mr.edges_num, 0);
-  Array<MEdgeDataPrev> edge_data(mr.edges_num);
-
+  Array<int2> edge_faces(mr.edges_num, int2(-1));
   for (const int face : faces.index_range()) {
     for (const int corner : faces[face]) {
-      const int edge = corner_edges[corner];
-      if (!optimal_display_edges.is_empty() && !optimal_display_edges[edge]) {
-        vbo_data[corner] = 1.0f;
-        continue;
+      int2 &pair = edge_faces[corner_edges[corner]];
+      if (pair.x == -1) {
+        pair.x = face;
       }
-
-      MEdgeDataPrev *medata = &edge_data[edge];
-
-      const int8_t face_count = edge_face_count[edge];
-      vbo_data[corner] = 0;
-      if (face_count < 4) {
-        if (face_count == 0) {
-          /* Prepare to calculate the factor. */
-          medata->corner_a = corner;
-          medata->data = face;
-        }
-        else if (face_count == 1) {
-          /* Calculate the factor for both corners. */
-          const int other_face = medata->data;
-          const float factor = edge_factor_calc(face_normals[other_face], face_normals[face]);
-          vbo_data[medata->corner_a] = factor;
-          vbo_data[corner] = factor;
-
-          /* If the count still changes, use this `data` member to inform the corner. */
-          medata->data = corner;
-        }
-        else {
-          /* Non-manifold edge. Always visible. */
-          const int corner_a = medata->corner_a;
-          const int corner_b = medata->data;
-          vbo_data[corner_a] = 0;
-          vbo_data[corner_b] = 0;
-        }
-
-        edge_face_count[edge]++;
+      else if (pair.y == -1) {
+        pair.y = face;
+      }
+      else {
+        pair.y = -2;
       }
     }
   }
+
+  Array<float> factors(mr.edges_num);
+  threading::parallel_for(factors.index_range(), 4096, [&](const IndexRange range) {
+    for (const int edge : range) {
+      const int2 pair = edge_faces[edge];
+      if (!optimal_display_edges.is_empty() && !optimal_display_edges[edge]) {
+        factors[edge] = 1.0f;
+      }
+      else {
+        factors[edge] = pair.y >= 0 ? edge_factor_calc(face_normals[pair.x], face_normals[pair.y]) :
+                                      0.0f;
+      }
+    }
+  });
+  threading::parallel_for(corner_edges.index_range(), 4096, [&](const IndexRange range) {
+    for (const int corner : range) {
+      vbo_data[corner] = factors[corner_edges[corner]];
+    }
+  });
 }
 
 static void extract_edge_factor_bm(const MeshRenderData &mr, MutableSpan<float> vbo_data)

@@ -9,6 +9,7 @@
  */
 
 #include <cstddef>
+#include <optional>
 
 #include "MEM_guardedalloc.h"
 
@@ -22,6 +23,7 @@
 #include "BLI_polyfill_2d.h"
 #include "BLI_polyfill_2d_beautify.h"
 #include "BLI_quadric.h"
+#include "BLI_task.hh"
 #include "BLI_utildefines_stack.h"
 
 #include "BKE_customdata.hh"
@@ -230,44 +232,28 @@ static float bm_decim_build_edge_cost_single__topology(BMEdge *e)
 
 #endif /* USE_TOPOLOGY_FALLBACK */
 
-static void bm_decim_build_edge_cost_single(BMEdge *e,
+static bool bm_decim_edge_has_triangle_faces(const BMEdge *e)
+{
+  return (BM_edge_is_boundary(e) && e->l->f->len == 3) ||
+         (BM_edge_is_manifold(e) && e->l->f->len == 3 && e->l->radial_next->f->len == 3);
+}
+
+static std::optional<float> bm_decim_edge_cost(BMEdge *e,
                                             const Quadric *vquadrics,
                                             const float *vweights,
-                                            const float vweight_factor,
-                                            Heap *eheap,
-                                            HeapNode **eheap_table)
+                                            const float vweight_factor)
 {
   float cost;
 
   if (UNLIKELY(vweights && ((vweights[BM_elem_index_get(e->v1)] == 0.0f) ||
                             (vweights[BM_elem_index_get(e->v2)] == 0.0f))))
   {
-    goto clear;
+    return std::nullopt;
   }
 
-  /* Check we can collapse, some edges we better not touch. */
-  if (BM_edge_is_boundary(e)) {
-    if (e->l->f->len == 3) {
-      /* Pass. */
-    }
-    else {
-      /* Only collapse triangles. */
-      goto clear;
-    }
+  if (!bm_decim_edge_has_triangle_faces(e)) {
+    return std::nullopt;
   }
-  else if (BM_edge_is_manifold(e)) {
-    if ((e->l->f->len == 3) && (e->l->radial_next->f->len == 3)) {
-      /* Pass. */
-    }
-    else {
-      /* Only collapse triangles. */
-      goto clear;
-    }
-  }
-  else {
-    goto clear;
-  }
-  /* End sanity check. */
 
   {
     double optimize_co[3];
@@ -318,14 +304,25 @@ static void bm_decim_build_edge_cost_single(BMEdge *e,
     }
   }
 
-  BLI_heap_insert_or_update(eheap, &eheap_table[BM_elem_index_get(e)], cost, e);
-  return;
+  return cost;
+}
 
-clear:
-  if (eheap_table[BM_elem_index_get(e)]) {
-    BLI_heap_remove(eheap, eheap_table[BM_elem_index_get(e)]);
+static void bm_decim_build_edge_cost_single(BMEdge *e,
+                                            const Quadric *vquadrics,
+                                            const float *vweights,
+                                            const float vweight_factor,
+                                            Heap *eheap,
+                                            HeapNode **eheap_table)
+{
+  const std::optional<float> cost = bm_decim_edge_cost(e, vquadrics, vweights, vweight_factor);
+  HeapNode *&node = eheap_table[BM_elem_index_get(e)];
+  if (cost) {
+    BLI_heap_insert_or_update(eheap, &node, *cost, e);
   }
-  eheap_table[BM_elem_index_get(e)] = nullptr;
+  else if (node) {
+    BLI_heap_remove(eheap, node);
+    node = nullptr;
+  }
 }
 
 /* use this for degenerate cases - add back to the heap with an invalid cost,
@@ -343,17 +340,22 @@ static void bm_decim_build_edge_cost(BMesh *bm,
                                      Heap *eheap,
                                      HeapNode **eheap_table)
 {
-  BMIter iter;
-  BMEdge *e;
-  uint i;
-
-  BM_ITER_MESH_INDEX (e, &iter, bm, BM_EDGES_OF_MESH, i) {
-    BM_elem_index_set(e, i); /* set_inline */
-    /* keep sanity check happy */
-    eheap_table[i] = nullptr;
-    bm_decim_build_edge_cost_single(e, vquadrics, vweights, vweight_factor, eheap, eheap_table);
+  BM_mesh_elem_table_ensure(bm, BM_EDGE);
+  const Span<BMEdge *> edges(bm->etable, bm->totedge);
+  for (const int i : edges.index_range()) {
+    BM_elem_index_set(edges[i], i);
   }
   bm->elem_index_dirty &= ~BM_EDGE;
+
+  Array<std::optional<float>> costs(edges.size());
+  threading::parallel_for(edges.index_range(), 2048, [&](const IndexRange range) {
+    for (const int i : range) {
+      costs[i] = bm_decim_edge_cost(edges[i], vquadrics, vweights, vweight_factor);
+    }
+  });
+  for (const int i : edges.index_range()) {
+    eheap_table[i] = costs[i] ? BLI_heap_insert(eheap, *costs[i], edges[i]) : nullptr;
+  }
 }
 
 #ifdef USE_SYMMETRY
@@ -538,6 +540,17 @@ static bool bm_decim_triangulate_begin(BMesh *bm, int *r_edges_tri_tot)
   bool has_cut = false;
 
   BLI_assert((bm->elem_index_dirty & BM_VERT) == 0);
+
+  bool needs_triangulation = false;
+  BM_ITER_MESH (f, &iter, bm, BM_FACES_OF_MESH) {
+    if (f->len > 3) {
+      needs_triangulation = true;
+      break;
+    }
+  }
+  if (!needs_triangulation) {
+    return false;
+  }
 
   /* first clear loop index values */
   BM_ITER_MESH (f, &iter, bm, BM_FACES_OF_MESH) {
@@ -1272,6 +1285,17 @@ static bool bm_decim_edge_collapse(BMesh *bm,
           }
 
           BLI_assert(BM_vert_in_edge(e_outer, l->v) == false);
+
+          /* The outer edge's endpoint data is unchanged. Recheck triangle eligibility and
+           * retry edges that were absent or rejected by an earlier collapse attempt. */
+          HeapNode *node = eheap_table[BM_elem_index_get(e_outer)];
+          if (node && BLI_heap_node_value(node) != COST_INVALID) {
+            if (!bm_decim_edge_has_triangle_faces(e_outer)) {
+              BLI_heap_remove(eheap, node);
+              eheap_table[BM_elem_index_get(e_outer)] = nullptr;
+            }
+            continue;
+          }
 
           bm_decim_build_edge_cost_single(
               e_outer, vquadrics, vweights, vweight_factor, eheap, eheap_table);

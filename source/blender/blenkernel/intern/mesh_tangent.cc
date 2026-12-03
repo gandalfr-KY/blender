@@ -123,7 +123,7 @@ struct SGLSLMeshToTangent {
   Span<float3> face_normals;
   Span<float3> corner_normals;
   Span<float2> uv_map;
-  Span<float3> orco;
+  Span<float2> orco_uv;
   Span<bool> sharp_faces;
   MutableSpan<float4> tangents;
 
@@ -163,12 +163,11 @@ struct SGLSLMeshToTangent {
   {
 #ifdef USE_TRI_DETECT_QUADS
     if (face_as_quad_map) {
-      tri = this->corner_tris[face_as_quad_map[face_num]];
       face_index = this->tri_faces[face_as_quad_map[face_num]];
       if (this->faces[face_index].size() == 4) {
         return uint(this->faces[face_index][vert_num]);
       }
-      /* fall through to regular triangle */
+      tri = this->corner_tris[face_as_quad_map[face_num]];
     }
     else {
       tri = this->corner_tris[face_num];
@@ -209,10 +208,8 @@ struct SGLSLMeshToTangent {
       const float2 &uv = this->uv_map[loop_index];
       return mikk::float3(uv[0], uv[1], 1.0f);
     }
-    const float *l_orco = this->orco[this->corner_verts[loop_index]];
-    float u, v;
-    map_to_sphere(&u, &v, l_orco[0], l_orco[1], l_orco[2]);
-    return mikk::float3(u, v, 1.0f);
+    const float2 &uv = this->orco_uv[this->corner_verts[loop_index]];
+    return mikk::float3(uv[0], uv[1], 1.0f);
   }
 
   mikk::float3 GetNormal(const uint face_num, const uint vert_num)
@@ -315,6 +312,18 @@ Array<Array<float4>> calc_uv_tangents(const Span<float3> vert_positions,
   calc_face_as_quad_map(
       faces, corner_tris, corner_tri_faces, num_face_as_quad_map, face_as_quad_map);
 
+  Array<float2> orco_uv;
+  for (const Span<float2> uv_map : uv_maps) {
+    if (uv_map.is_empty()) {
+      orco_uv.reinitialize(vert_positions.size());
+      for (const int64_t vert : vert_positions.index_range()) {
+        const float3 &co = vert_positions[vert];
+        map_to_sphere(&orco_uv[vert].x, &orco_uv[vert].y, co.x, co.y, co.z);
+      }
+      break;
+    }
+  }
+
   Array<Array<float4>> results(uv_maps.size());
   threading::parallel_for(uv_maps.index_range(), 1, [&](const IndexRange range) {
     for (const int64_t i : range) {
@@ -329,7 +338,7 @@ Array<Array<float4>> calc_uv_tangents(const Span<float3> vert_positions,
       mesh2tangent.face_normals = face_normals;
       mesh2tangent.corner_normals = corner_normals;
       mesh2tangent.uv_map = uv_maps[i];
-      mesh2tangent.orco = vert_positions;
+      mesh2tangent.orco_uv = orco_uv;
 
       mesh2tangent.face_as_quad_map = face_as_quad_map;
       mesh2tangent.num_face_as_quad_map = num_face_as_quad_map;
@@ -378,7 +387,14 @@ Array<float4> calc_orco_tangents(const Span<float3> vert_positions,
   mesh2tangent.face_normals = face_normals;
   mesh2tangent.corner_normals = corner_normals;
   mesh2tangent.sharp_faces = sharp_faces;
-  mesh2tangent.orco = vert_orco;
+  Array<float2> orco_uv(vert_orco.size());
+  threading::parallel_for(vert_orco.index_range(), 4096, [&](const IndexRange range) {
+    for (const int64_t vert : range) {
+      const float3 &co = vert_orco[vert];
+      map_to_sphere(&orco_uv[vert].x, &orco_uv[vert].y, co.x, co.y, co.z);
+    }
+  });
+  mesh2tangent.orco_uv = orco_uv;
 
   mesh2tangent.face_as_quad_map = face_as_quad_map;
   mesh2tangent.num_face_as_quad_map = num_face_as_quad_map;

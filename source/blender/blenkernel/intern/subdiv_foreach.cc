@@ -502,7 +502,7 @@ static void subdiv_foreach_edge_vertices_special_do(ForeachTaskContext *ctx,
                 corner,
                 subdiv_vert_index);
     }
-    const int next_corner = (corner + 1) % coarse_face.size();
+    const int next_corner = corner + 1 == coarse_face.size() ? 0 : corner + 1;
     const int next_ptex_face_index = ptex_face_start_index + next_corner;
     for (int vert_index = 1; vert_index < num_vertices_per_ptex_edge - 1;
          vert_index++, subdiv_vert_index += vert_delta)
@@ -853,7 +853,7 @@ static void subdiv_foreach_edges_all_patches_special(ForeachTaskContext *ctx,
   }
   /* Create connections between ptex faces. */
   for (int corner = 0; corner < coarse_face.size(); corner++) {
-    const int next_corner = (corner + 1) % coarse_face.size();
+    const int next_corner = corner + 1 == coarse_face.size() ? 0 : corner + 1;
     int current_patch_vert_index = start_vert_index + corner * num_inner_vertices_per_ptex +
                                    ptex_face_inner_resolution;
     int next_path_vert_index = start_vert_index + next_corner * num_inner_vertices_per_ptex +
@@ -1221,7 +1221,7 @@ static void subdiv_foreach_loops_regular(ForeachTaskContext *ctx,
       int e2;
       if (i == 0) {
         e2 = start_edge_index + num_edges_per_ptex_face_get(resolution - 2) +
-             ((corner - 1 + coarse_face.size()) % coarse_face.size()) *
+             (corner == 0 ? coarse_face.size() - 1 : corner - 1) *
                  num_subdiv_vertices_per_coarse_edge +
              num_subdiv_vertices_per_coarse_edge - 1;
       }
@@ -1330,7 +1330,7 @@ static void subdiv_foreach_loops_special(ForeachTaskContext *ctx,
   }
   /* Create connections between ptex faces. */
   for (int corner = 0; corner < coarse_face.size(); corner++) {
-    const int next_corner = (corner + 1) % coarse_face.size();
+    const int next_corner = corner + 1 == coarse_face.size() ? 0 : corner + 1;
     const int corner_edge_index = start_edge_index + corner * num_inner_edges_per_ptex_face;
     const int next_corner_edge_index = start_edge_index +
                                        next_corner * num_inner_edges_per_ptex_face;
@@ -1797,14 +1797,14 @@ bool foreach_subdiv_geometry(Subdiv *subdiv,
 
   BLI_task_parallel_range(
       0, coarse_mesh->faces_num, &ctx, subdiv_foreach_task, &parallel_range_settings);
-  if (context->vert_loose != nullptr) {
+  if (context->vert_loose != nullptr && !coarse_mesh->verts_no_face().is_empty()) {
     BLI_task_parallel_range(0,
                             coarse_mesh->verts_num,
                             &ctx,
                             subdiv_foreach_loose_vertices_task,
                             &parallel_range_settings);
   }
-  if (context->vert_of_loose_edge != nullptr) {
+  if (context->vert_of_loose_edge != nullptr && !coarse_mesh->loose_edges().is_empty()) {
     BLI_task_parallel_range(0,
                             coarse_mesh->edges_num,
                             &ctx,

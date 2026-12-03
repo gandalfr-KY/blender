@@ -60,10 +60,11 @@ static void mesh_render_data_loose_geom_ensure(const MeshRenderData &mr, MeshBuf
 {
   /* Early exit: Are loose geometry already available.
    * Only checking for loose verts as loose edges and verts are calculated at the same time. */
-  if (!cache.loose_geom.verts.is_empty()) {
+  if (cache.loose_geom.is_computed) {
     return;
   }
   mesh_render_data_loose_geom_build(mr, cache);
+  cache.loose_geom.is_computed = true;
 }
 
 void mesh_render_data_update_loose_geom(MeshRenderData &mr, MeshBufferCache &cache)
@@ -173,29 +174,70 @@ static Array<int> mesh_render_data_mat_tri_len_build(const MeshRenderData &mr)
   return std::move(tris_num_by_material);
 }
 
+/* Assign each chunk a disjoint range per material in face order. */
+template<typename FaceInfo>
+static Array<int> calc_face_tri_starts(const int faces_num,
+                                      MutableSpan<int> material_tri_starts,
+                                      const FaceInfo &face_info)
+{
+  const int materials_num = material_tri_starts.size();
+  const int chunk_size = std::max(2048, materials_num);
+  const IndexRange chunks((int64_t(faces_num) + chunk_size - 1) / chunk_size);
+  Array<int> counts(chunks.size() * materials_num, 0);
+  Array<int> face_materials(faces_num);
+  Array<int> offsets(faces_num);
+  threading::parallel_for(chunks, 1, [&](const IndexRange range) {
+    for (const int chunk : range) {
+      const int start = chunk * chunk_size;
+      MutableSpan<int> local = counts.as_mutable_span().slice(chunk * materials_num, materials_num);
+      for (const int face : IndexRange(start, std::min(chunk_size, faces_num - start))) {
+        const int2 entry = face_info(face);
+        face_materials[face] = entry.x;
+        if (entry.x >= 0) {
+          offsets[face] = local[entry.x];
+          local[entry.x] += entry.y;
+        }
+        else {
+          offsets[face] = -1;
+        }
+      }
+    }
+  });
+
+  for (const int chunk : chunks) {
+    for (const int material : material_tri_starts.index_range()) {
+      int &count = counts[chunk * materials_num + material];
+      const int start = material_tri_starts[material];
+      material_tri_starts[material] += count;
+      count = start;
+    }
+  }
+
+  threading::parallel_for(chunks, 1, [&](const IndexRange range) {
+    for (const int chunk : range) {
+      const int start = chunk * chunk_size;
+      const Span<int> local = counts.as_span().slice(chunk * materials_num, materials_num);
+      for (const int face : IndexRange(start, std::min(chunk_size, faces_num - start))) {
+        if (face_materials[face] >= 0) {
+          offsets[face] += local[face_materials[face]];
+        }
+      }
+    }
+  });
+  return offsets;
+}
+
 static Array<int> calc_face_tri_starts_bmesh(const MeshRenderData &mr,
                                              MutableSpan<int> material_tri_starts)
 {
   BMesh &bm = *mr.bm;
-  Array<int> face_tri_offsets(bm.totface);
-#ifndef NDEBUG
-  face_tri_offsets.fill(-1);
-#endif
-
-  const int mat_last = mr.materials_num - 1;
-  BMIter iter;
-  BMFace *face;
-  int i;
-  BM_ITER_MESH_INDEX (face, &iter, &bm, BM_FACES_OF_MESH, i) {
-    if (BM_elem_flag_test(face, BM_ELEM_HIDDEN)) {
-      continue;
-    }
-    const int mat = std::clamp(int(face->mat_nr), 0, mat_last);
-    face_tri_offsets[i] = material_tri_starts[mat];
-    material_tri_starts[mat] += face->len - 2;
-  }
-
-  return face_tri_offsets;
+  return calc_face_tri_starts(bm.totface, material_tri_starts, [&](const int i) {
+    const BMFace &face = *BM_face_at_index(&bm, i);
+    const int mat = BM_elem_flag_test(&face, BM_ELEM_HIDDEN) ?
+                        -1 :
+                        std::clamp(int(face.mat_nr), 0, mr.materials_num - 1);
+    return int2(mat, face.len - 2);
+  });
 }
 
 static bool mesh_is_single_material(const OffsetIndices<int> material_tri_starts)
@@ -218,35 +260,18 @@ static std::optional<Array<int>> calc_face_tri_starts_mesh(const MeshRenderData 
   const OffsetIndices faces = mr.faces;
   const Span<bool> hide_poly = mr.hide_poly;
 
-  Array<int> face_tri_offsets(faces.size());
-#ifndef NDEBUG
-  face_tri_offsets.fill(-1);
-#endif
-
-  if (single_material) {
-    int offset = 0;
-    for (const int face : faces.index_range()) {
-      if (hide_poly[face]) {
-        continue;
-      }
-      face_tri_offsets[face] = offset;
-      offset += bke::mesh::face_triangles_num(faces[face].size());
-    }
-    return face_tri_offsets;
-  }
-
   const Span<int> material_indices = mr.material_indices;
-  const int mat_last = mr.materials_num - 1;
-  for (const int face : faces.index_range()) {
-    if (!hide_poly.is_empty() && hide_poly[face]) {
-      continue;
-    }
-    const int mat = std::clamp(material_indices[face], 0, mat_last);
-    face_tri_offsets[face] = material_tri_starts[mat];
-    material_tri_starts[mat] += bke::mesh::face_triangles_num(faces[face].size());
+  Array<int, 1> single_material_start(1, 0);
+  if (single_material) {
+    material_tri_starts = single_material_start;
   }
-
-  return face_tri_offsets;
+  return calc_face_tri_starts(faces.size(), material_tri_starts, [&](const int face) {
+    if (!hide_poly.is_empty() && hide_poly[face]) {
+      return int2(-1, 0);
+    }
+    const int mat = single_material ? 0 : std::clamp(material_indices[face], 0, mr.materials_num - 1);
+    return int2(mat, bke::mesh::face_triangles_num(faces[face].size()));
+  });
 }
 
 static SortedFaceData mesh_render_data_faces_sorted_build(const MeshRenderData &mr)

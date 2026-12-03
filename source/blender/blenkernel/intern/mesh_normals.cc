@@ -125,11 +125,24 @@ static float3 normal_calc_ngon(const Span<float3> vert_positions, const Span<int
   float3 normal(0);
 
   /* Newell's Method */
-  const float *v_prev = vert_positions[face_verts.last()];
-  for (const int i : face_verts.index_range()) {
-    const float *v_curr = vert_positions[face_verts[i]];
-    add_newell_cross_v3_v3v3(normal, v_prev, v_curr);
-    v_prev = v_curr;
+  if (face_verts.size() == 3 || face_verts.size() == 4) {
+    const float3 &a = vert_positions[face_verts[0]];
+    const float3 &b = vert_positions[face_verts[1]];
+    const float3 &c = vert_positions[face_verts[2]];
+    add_newell_cross_v3_v3v3(normal, vert_positions[face_verts.last()], a);
+    add_newell_cross_v3_v3v3(normal, a, b);
+    add_newell_cross_v3_v3v3(normal, b, c);
+    if (face_verts.size() == 4) {
+      add_newell_cross_v3_v3v3(normal, c, vert_positions[face_verts[3]]);
+    }
+  }
+  else {
+    const float *v_prev = vert_positions[face_verts.last()];
+    for (const int i : face_verts.index_range()) {
+      const float *v_curr = vert_positions[face_verts[i]];
+      add_newell_cross_v3_v3v3(normal, v_prev, v_curr);
+      v_prev = v_curr;
+    }
   }
 
   if (UNLIKELY(normalize_v3(normal) == 0.0f)) {
@@ -1292,8 +1305,7 @@ void normals_calc_corners(const Span<float3> vert_positions,
       edge_infos.resize(local_edge_by_vert.size());
       calc_connecting_edge_info(corner_edges, sharp_edges, sharp_faces, corner_infos, edge_infos);
 
-      edge_dirs.resize(edge_infos.size());
-      calc_edge_directions(vert_positions, local_edge_by_vert, vert_position, edge_dirs);
+      edge_dirs.clear();
 
       /* Though we are protected from traversing to the same corner twice by the fact that 3-way
        * connections are marked sharp, we need to maintain the "visited" status of each corner so
@@ -1308,6 +1320,13 @@ void normals_calc_corners(const Span<float3> vert_positions,
       while (true) {
         corners_in_fan.clear();
         traverse_fan_local_corners(corner_infos, edge_infos, start_local_corner, corners_in_fan);
+
+        if (edge_dirs.is_empty() &&
+            (corners_in_fan.size() > 1 || !custom_normals.is_empty() || r_fan_spaces))
+        {
+          edge_dirs.resize(edge_infos.size());
+          calc_edge_directions(vert_positions, local_edge_by_vert, vert_position, edge_dirs);
+        }
 
         float3 fan_normal = accumulate_fan_normal(
             corner_infos, edge_dirs, face_normals, corners_in_fan);
@@ -1466,6 +1485,7 @@ static void mesh_normals_corner_custom_set(const Span<float3> positions,
    * spacearr/smooth fans matching given custom corner_normals. Note this code *will never* unsharp
    * edges! And quite obviously, when we set custom normals per vertices, running this is
    * absolutely useless. */
+  bool added_sharp_edge = false;
   if (use_vertices) {
     done_corners.fill(true);
   }
@@ -1512,7 +1532,9 @@ static void mesh_normals_corner_custom_set(const Span<float3> positions,
           const int edge = corner_edges[corner];
           const int edge_prev = corner_edges[corner_prev];
           const int prev_edge = corner_edges[prev_corner];
-          sharp_edges[prev_edge == edge_prev ? prev_edge : edge] = true;
+          const int sharp_edge = prev_edge == edge_prev ? prev_edge : edge;
+          added_sharp_edge |= !sharp_edges[sharp_edge];
+          sharp_edges[sharp_edge] = true;
 
           org_nor = nor;
         }
@@ -1535,11 +1557,15 @@ static void mesh_normals_corner_custom_set(const Span<float3> positions,
           const int edge = corner_edges[corner];
           const int edge_prev = corner_edges[corner_prev];
           const int prev_edge = corner_edges[prev_corner];
-          sharp_edges[prev_edge == edge_prev ? prev_edge : edge] = true;
+          const int sharp_edge = prev_edge == edge_prev ? prev_edge : edge;
+          added_sharp_edge |= !sharp_edges[sharp_edge];
+          sharp_edges[sharp_edge] = true;
         }
       }
     }
 
+  }
+  if (added_sharp_edge) {
     /* And now, recompute our new auto `corner_normals` and lnor spacearr! */
     normals_calc_corners(positions,
                          faces,

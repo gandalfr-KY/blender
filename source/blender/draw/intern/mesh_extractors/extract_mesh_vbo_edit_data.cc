@@ -16,21 +16,37 @@
 
 namespace blender::draw {
 
+struct EditEdgeSelection {
+  bool vertex_select_mode;
+  Vector<const BMEdge *, 8> active_face_edges;
+
+  explicit EditEdgeSelection(const MeshRenderData &mr)
+  {
+    const ToolSettings *ts = mr.toolsettings;
+    vertex_select_mode = ts && (ts->selectmode & SCE_SELECT_VERTEX) != 0;
+    if (ts && ts->selectmode == SCE_SELECT_FACE && mr.efa_act) {
+      const BMLoop *first = BM_FACE_FIRST_LOOP(mr.efa_act);
+      const BMLoop *loop = first;
+      do {
+        active_face_edges.append(loop->e);
+        loop = loop->next;
+      } while (loop != first);
+    }
+  }
+};
+
 static void mesh_render_data_edge_flag(const MeshRenderData &mr,
+                                       const EditEdgeSelection &selection,
                                        const BMEdge *eed,
                                        EditLoopData &eattr)
 {
-  const ToolSettings *ts = mr.toolsettings;
-  const bool is_vertex_select_mode = (ts != nullptr) && (ts->selectmode & SCE_SELECT_VERTEX) != 0;
-  const bool is_face_only_select_mode = (ts != nullptr) && (ts->selectmode == SCE_SELECT_FACE);
-
   if (eed == mr.eed_act) {
     eattr.e_flag |= VFLAG_EDGE_ACTIVE;
   }
-  if (!is_vertex_select_mode && BM_elem_flag_test(eed, BM_ELEM_SELECT)) {
+  if (!selection.vertex_select_mode && BM_elem_flag_test(eed, BM_ELEM_SELECT)) {
     eattr.e_flag |= VFLAG_EDGE_SELECTED;
   }
-  if (is_vertex_select_mode && BM_elem_flag_test(eed->v1, BM_ELEM_SELECT) &&
+  if (selection.vertex_select_mode && BM_elem_flag_test(eed->v1, BM_ELEM_SELECT) &&
       BM_elem_flag_test(eed->v2, BM_ELEM_SELECT))
   {
     eattr.e_flag |= VFLAG_EDGE_SELECTED;
@@ -48,19 +64,15 @@ static void mesh_render_data_edge_flag(const MeshRenderData &mr,
    *
    * This isn't ideal since it can't be used when mixing edge/face modes
    * but it's still better than not being able to see the active face. */
-  if (is_face_only_select_mode) {
-    if (mr.efa_act != nullptr) {
-      if (BM_edge_in_face(eed, mr.efa_act)) {
-        eattr.e_flag |= VFLAG_EDGE_ACTIVE;
-      }
-    }
+  if (selection.active_face_edges.contains(eed)) {
+    eattr.e_flag |= VFLAG_EDGE_ACTIVE;
   }
 
   /* Use half a byte for value range */
   if (mr.edge_crease_ofs != -1) {
     float crease = BM_ELEM_CD_GET_FLOAT(eed, mr.edge_crease_ofs);
     if (crease > 0) {
-      eattr.crease = uchar(ceil(crease * 15.0f));
+      eattr.crease = uchar(ceilf(crease * 15.0f));
     }
   }
   /* Use a byte for value range */
@@ -93,7 +105,7 @@ static void mesh_render_data_vert_flag(const MeshRenderData &mr,
   if (mr.vert_crease_ofs != -1) {
     float crease = BM_ELEM_CD_GET_FLOAT(eve, mr.vert_crease_ofs);
     if (crease > 0) {
-      eattr.crease |= uchar(ceil(crease * 15.0f)) << 4;
+      eattr.crease |= uchar(ceilf(crease * 15.0f)) << 4;
     }
   }
 }
@@ -120,6 +132,7 @@ static void extract_edit_data_mesh(const MeshRenderData &mr, MutableSpan<EditLoo
   const OffsetIndices faces = mr.faces;
   const Span<int> corner_verts = mr.corner_verts;
   const Span<int> corner_edges = mr.corner_edges;
+  const EditEdgeSelection selection(mr);
   threading::parallel_for(faces.index_range(), 2048, [&](const IndexRange range) {
     for (const int face : range) {
       EditLoopData face_value = {};
@@ -133,7 +146,7 @@ static void extract_edit_data_mesh(const MeshRenderData &mr, MutableSpan<EditLoo
           mesh_render_data_vert_flag(mr, bm_vert, value);
         }
         if (const BMEdge *bm_edge = bm_original_edge_get(mr, corner_edges[corner])) {
-          mesh_render_data_edge_flag(mr, bm_edge, value);
+          mesh_render_data_edge_flag(mr, selection, bm_edge, value);
         }
       }
     }
@@ -146,7 +159,7 @@ static void extract_edit_data_mesh(const MeshRenderData &mr, MutableSpan<EditLoo
         EditLoopData &value_2 = loose_edge_data[pos * 2 + 1];
         if (const BMEdge *bm_edge = bm_original_edge_get(mr, edge_i)) {
           value_1 = {};
-          mesh_render_data_edge_flag(mr, bm_edge, value_1);
+          mesh_render_data_edge_flag(mr, selection, bm_edge, value_1);
           value_2 = value_1;
         }
         else {
@@ -181,6 +194,7 @@ static void extract_edit_data_bm(const MeshRenderData &mr, MutableSpan<EditLoopD
   const BMesh &bm = *mr.bm;
   const BMUVOffsets uv_offsets_none = BMUVOFFSETS_NONE;
 
+  const EditEdgeSelection selection(mr);
   threading::parallel_for(IndexRange(bm.totface), 2048, [&](const IndexRange range) {
     for (const int face_index : range) {
       const BMFace &face = *BM_face_at_index(&const_cast<BMesh &>(bm), face_index);
@@ -191,7 +205,7 @@ static void extract_edit_data_bm(const MeshRenderData &mr, MutableSpan<EditLoopD
         const int index = BM_elem_index_get(loop);
         EditLoopData &value = corners_data[index];
         value = face_value;
-        mesh_render_data_edge_flag(mr, loop->e, value);
+        mesh_render_data_edge_flag(mr, selection, loop->e, value);
         mesh_render_data_vert_flag(mr, loop->v, value);
         loop = loop->next;
       }
@@ -204,7 +218,7 @@ static void extract_edit_data_bm(const MeshRenderData &mr, MutableSpan<EditLoopD
         EditLoopData &value_2 = loose_edge_data[pos * 2 + 1];
         const BMEdge &edge = *BM_edge_at_index(&const_cast<BMesh &>(bm), edge_i);
         value_1 = {};
-        mesh_render_data_edge_flag(mr, &edge, value_1);
+        mesh_render_data_edge_flag(mr, selection, &edge, value_1);
         value_2 = value_1;
         mesh_render_data_vert_flag(mr, edge.v1, value_1);
         mesh_render_data_vert_flag(mr, edge.v2, value_2);
@@ -252,6 +266,7 @@ static void extract_edit_subdiv_data_mesh(const MeshRenderData &mr,
   MutableSpan loose_edge_data = vbo_data.slice(corners_num, loose_edges_num * verts_per_edge);
   MutableSpan loose_vert_data = vbo_data.take_back(mr.loose_verts.size());
 
+  const EditEdgeSelection selection(mr);
   threading::parallel_for(IndexRange(subdiv_cache.num_subdiv_quads), 2048, [&](IndexRange range) {
     for (const int subdiv_quad : range) {
       const int coarse_face = subdiv_loop_face_index[subdiv_quad * 4];
@@ -274,7 +289,7 @@ static void extract_edit_subdiv_data_mesh(const MeshRenderData &mr,
         const int edge_origindex = subdiv_loop_edge_index[subdiv_corner];
         if (edge_origindex != -1) {
           if (const BMEdge *bm_edge = BM_edge_at_index(mr.bm, edge_origindex)) {
-            mesh_render_data_edge_flag(mr, bm_edge, value);
+            mesh_render_data_edge_flag(mr, selection, bm_edge, value);
           }
         }
       }
@@ -288,7 +303,7 @@ static void extract_edit_subdiv_data_mesh(const MeshRenderData &mr,
                                                                verts_per_edge);
         if (const BMEdge *edge = bm_original_edge_get(mr, edge_i)) {
           EditLoopData value{};
-          mesh_render_data_edge_flag(mr, edge, value);
+          mesh_render_data_edge_flag(mr, selection, edge, value);
           data.fill(value);
         }
         else {
@@ -331,6 +346,7 @@ static void extract_edit_subdiv_data_bm(const MeshRenderData &mr,
   MutableSpan loose_vert_data = vbo_data.take_back(mr.loose_verts.size());
 
   BMesh &bm = *mr.bm;
+  const EditEdgeSelection selection(mr);
   threading::parallel_for(IndexRange(subdiv_cache.num_subdiv_quads), 2048, [&](IndexRange range) {
     for (const int subdiv_quad : range) {
       const int coarse_face = subdiv_loop_face_index[subdiv_quad * 4];
@@ -352,7 +368,7 @@ static void extract_edit_subdiv_data_bm(const MeshRenderData &mr,
         const int edge_origindex = subdiv_loop_edge_index[subdiv_corner];
         if (edge_origindex != -1) {
           const BMEdge *bm_edge = BM_edge_at_index(mr.bm, edge_origindex);
-          mesh_render_data_edge_flag(mr, bm_edge, value);
+          mesh_render_data_edge_flag(mr, selection, bm_edge, value);
         }
       }
     }
@@ -364,7 +380,7 @@ static void extract_edit_subdiv_data_bm(const MeshRenderData &mr,
                                                                verts_per_edge);
         const BMEdge *edge = BM_edge_at_index(&bm, edge_i);
         EditLoopData value{};
-        mesh_render_data_edge_flag(mr, edge, value);
+        mesh_render_data_edge_flag(mr, selection, edge, value);
         data.fill(value);
         mesh_render_data_vert_flag(mr, edge->v1, data.first());
         mesh_render_data_vert_flag(mr, edge->v2, data.last());

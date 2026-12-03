@@ -94,21 +94,23 @@ gpu::VertBufPtr extract_uv_maps(const MeshRenderData &mr, const MeshBatchCache &
   threading::memory_bandwidth_bound_task(uv_data.size_in_bytes() * 2, [&]() {
     if (mr.extract_type == MeshExtractType::BMesh) {
       const BMesh &bm = *mr.bm;
-      for (const int i : uv_layers.index_range()) {
-        MutableSpan<float2> data = uv_data.slice(i * bm.totloop, bm.totloop);
-        const int offset = CustomData_get_offset_named(&bm.ldata, CD_PROP_FLOAT2, uv_layers[i]);
-        threading::parallel_for(IndexRange(bm.totface), 2048, [&](const IndexRange range) {
-          for (const int face_index : range) {
-            const BMFace &face = *BM_face_at_index(&const_cast<BMesh &>(bm), face_index);
-            const BMLoop *loop = BM_FACE_FIRST_LOOP(&face);
-            for ([[maybe_unused]] const int i : IndexRange(face.len)) {
-              const int index = BM_elem_index_get(loop);
-              data[index] = BM_ELEM_CD_GET_FLOAT_P(loop, offset);
-              loop = loop->next;
-            }
-          }
-        });
+      Vector<int, 8> offsets;
+      for (const StringRef layer : uv_layers) {
+        offsets.append(CustomData_get_offset_named(&bm.ldata, CD_PROP_FLOAT2, layer));
       }
+      threading::parallel_for(IndexRange(bm.totface), 2048, [&](const IndexRange range) {
+        for (const int face_index : range) {
+          const BMFace &face = *BM_face_at_index(&const_cast<BMesh &>(bm), face_index);
+          const BMLoop *loop = BM_FACE_FIRST_LOOP(&face);
+          for ([[maybe_unused]] const int corner : IndexRange(face.len)) {
+            const int index = BM_elem_index_get(loop);
+            for (const int layer : offsets.index_range()) {
+              uv_data[layer * bm.totloop + index] = BM_ELEM_CD_GET_FLOAT_P(loop, offsets[layer]);
+            }
+            loop = loop->next;
+          }
+        }
+      });
     }
     else {
       const bke::AttributeAccessor attributes = mr.mesh->attributes();

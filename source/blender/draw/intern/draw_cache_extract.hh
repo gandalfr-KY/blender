@@ -238,6 +238,7 @@ ENUM_OPERATORS(DRWBatchFlag);
 BLI_STATIC_ASSERT(MBC_BATCH_LEN < 64, "Number of batches exceeded the limit of bit fields");
 
 struct MeshExtractLooseGeom {
+  bool is_computed = false;
   /** Indices of all vertices not used by edges in the #Mesh or #BMesh. */
   IndexMask verts;
   /** Indices of all edges not used by faces in the #Mesh or #BMesh. */

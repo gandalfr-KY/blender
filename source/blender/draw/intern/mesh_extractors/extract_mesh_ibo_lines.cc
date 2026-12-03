@@ -6,6 +6,8 @@
  * \ingroup draw
  */
 
+#include <atomic>
+
 #include "BLI_array_utils.hh"
 
 #include "GPU_index_buffer.hh"
@@ -122,7 +124,7 @@ static void extract_lines_mesh(const MeshRenderData &mr,
      * the mesh's edges, so any remapping is unnecessary. Use a boolean array to avoid writing to
      * the same indices again multiple times from different threads. This is slightly beneficial
      * because booleans are 8 times smaller than the `uint2` for each edge. */
-    Array<bool> used(mr.edges_num, false);
+    Array<uint8_t> used(mr.edges_num, false);
     threading::memory_bandwidth_bound_task(
         used.as_span().size_in_bytes() + data.size_in_bytes() + corner_edges.size_in_bytes(),
         [&]() {
@@ -131,8 +133,9 @@ static void extract_lines_mesh(const MeshRenderData &mr,
               const IndexRange face = faces[face_index];
               for (const int corner : face) {
                 const int edge = corner_edges[corner];
-                if (!used[edge]) {
-                  used[edge] = true;
+                std::atomic_ref<uint8_t> claimed(used[edge]);
+                  if (!claimed.load(std::memory_order_relaxed) &&
+                      !claimed.exchange(1, std::memory_order_relaxed)) {
                   data[edge] = edge_from_corners(face, corner);
                 }
               }
@@ -151,9 +154,11 @@ static void extract_lines_mesh(const MeshRenderData &mr,
               const IndexRange face = faces[face_index];
               for (const int corner : face) {
                 const int edge = corner_edges[corner];
-                const int vbo_index = map[edge];
+                std::atomic_ref<int> mapped_index(map[edge]);
+                const int vbo_index = mapped_index.load(std::memory_order_relaxed) == -1 ?
+                                      -1 :
+                                      mapped_index.exchange(-1, std::memory_order_relaxed);
                 if (vbo_index != -1) {
-                  map[edge] = -1;
                   data[vbo_index] = edge_from_corners(face, corner);
                 }
               }

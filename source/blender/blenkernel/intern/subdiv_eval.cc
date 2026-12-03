@@ -162,7 +162,7 @@ static void set_face_varying_data_from_uv(Subdiv *subdiv,
 
   TaskParallelSettings parallel_range_settings;
   BLI_parallel_range_settings_defaults(&parallel_range_settings);
-  parallel_range_settings.min_iter_per_thread = 1;
+  parallel_range_settings.min_iter_per_thread = 64;
 
   BLI_task_parallel_range(
       0, num_faces, &ctx, set_face_varying_data_from_uv_task, &parallel_range_settings);

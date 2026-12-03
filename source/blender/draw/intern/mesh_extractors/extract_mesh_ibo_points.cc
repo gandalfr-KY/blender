@@ -6,6 +6,8 @@
  * \ingroup draw
  */
 
+#include <atomic>
+
 #include "GPU_index_buffer.hh"
 
 #include "draw_subdivision.hh"
@@ -75,10 +77,11 @@ static gpu::IndexBufPtr extract_points_mesh(const MeshRenderData &mr)
 
   threading::memory_bandwidth_bound_task(mr.corner_verts.size_in_bytes(), [&]() {
     if (visible_verts.size() == mr.verts_num) {
-      Array<bool> used(mr.verts_num, false);
+      Array<uint8_t> used(mr.verts_num, false);
       process_ibo_verts_mesh(mr, [&](const int ibo_index, const int vert) {
-        if (!used[vert]) {
-          used[vert] = true;
+        std::atomic_ref<uint8_t> claimed(used[vert]);
+          if (!claimed.load(std::memory_order_relaxed) &&
+              !claimed.exchange(1, std::memory_order_relaxed)) {
           data[vert] = ibo_index;
         }
       });
@@ -88,9 +91,11 @@ static gpu::IndexBufPtr extract_points_mesh(const MeshRenderData &mr)
       Array<int> map(mr.verts_num, -1);
       index_mask::build_reverse_map(visible_verts, map.as_mutable_span());
       process_ibo_verts_mesh(mr, [&](const int ibo_index, const int vert) {
-        const int index = map[vert];
+        std::atomic_ref<int> mapped_index(map[vert]);
+        const int index = mapped_index.load(std::memory_order_relaxed) == -1 ?
+                              -1 :
+                              mapped_index.exchange(-1, std::memory_order_relaxed);
         if (index != -1) {
-          map[vert] = -1;
           data[index] = ibo_index;
         }
       });
@@ -156,10 +161,11 @@ static gpu::IndexBufPtr extract_points_bm(const MeshRenderData &mr)
         exec_mode::grain_size(4096));
   }
   else if (visible_verts.size() == bm.totvert) {
-    Array<bool> used(mr.verts_num, false);
+    Array<uint8_t> used(mr.verts_num, false);
     process_ibo_verts_bm(mr, [&](const int ibo_index, const int vert) {
-      if (!used[vert]) {
-        used[vert] = true;
+      std::atomic_ref<uint8_t> claimed(used[vert]);
+        if (!claimed.load(std::memory_order_relaxed) &&
+            !claimed.exchange(1, std::memory_order_relaxed)) {
         data[vert] = ibo_index;
       }
     });
@@ -169,9 +175,11 @@ static gpu::IndexBufPtr extract_points_bm(const MeshRenderData &mr)
     Array<int> map(mr.verts_num, -1);
     index_mask::build_reverse_map(visible_verts, map.as_mutable_span());
     process_ibo_verts_bm(mr, [&](const int ibo_index, const int vert) {
-      const int index = map[vert];
+      std::atomic_ref<int> mapped_index(map[vert]);
+      const int index = mapped_index.load(std::memory_order_relaxed) == -1 ?
+                            -1 :
+                            mapped_index.exchange(-1, std::memory_order_relaxed);
       if (index != -1) {
-        map[vert] = -1;
         data[index] = ibo_index;
       }
     });

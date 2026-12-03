@@ -77,24 +77,23 @@ static void quadric_to_tensor_m3(const Quadric *q, double m[3][3])
  */
 static bool quadric_to_tensor_m3_inverse(const Quadric *q, double m[3][3], double epsilon)
 {
-  const double det = (q->a2 * (q->b2 * q->c2 - q->bc * q->bc) -
-                      q->ab * (q->ab * q->c2 - q->ac * q->bc) +
-                      q->ac * (q->ab * q->bc - q->ac * q->b2));
+  const double aa = q->b2 * q->c2 - q->bc * q->bc;
+  const double ab = q->ab * q->c2 - q->ac * q->bc;
+  const double ac = q->ab * q->bc - q->ac * q->b2;
+  const double det = q->a2 * aa - q->ab * ab + q->ac * ac;
 
   if (fabs(det) > epsilon) {
     const double invdet = 1.0 / det;
+    const double bb = q->a2 * q->c2 - q->ac * q->ac;
+    const double bc = q->ab * q->ac - q->a2 * q->bc;
+    const double cc = q->a2 * q->b2 - q->ab * q->ab;
 
-    m[0][0] = (q->b2 * q->c2 - q->bc * q->bc) * invdet;
-    m[1][0] = (q->bc * q->ac - q->ab * q->c2) * invdet;
-    m[2][0] = (q->ab * q->bc - q->b2 * q->ac) * invdet;
-
-    m[0][1] = (q->ac * q->bc - q->ab * q->c2) * invdet;
-    m[1][1] = (q->a2 * q->c2 - q->ac * q->ac) * invdet;
-    m[2][1] = (q->ab * q->ac - q->a2 * q->bc) * invdet;
-
-    m[0][2] = (q->ab * q->bc - q->ac * q->b2) * invdet;
-    m[1][2] = (q->ac * q->ab - q->a2 * q->bc) * invdet;
-    m[2][2] = (q->a2 * q->b2 - q->ab * q->ab) * invdet;
+    m[0][0] = aa * invdet;
+    m[0][1] = m[1][0] = (ab == 0.0 ? q->ac * q->bc - q->ab * q->c2 : -ab) * invdet;
+    m[0][2] = m[2][0] = ac * invdet;
+    m[1][1] = bb * invdet;
+    m[1][2] = m[2][1] = bc * invdet;
+    m[2][2] = cc * invdet;
 
     return true;
   }

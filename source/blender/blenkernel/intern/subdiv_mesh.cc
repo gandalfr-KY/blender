@@ -116,6 +116,9 @@ struct SubdivMeshContext {
   /* Write optimal display edge tags into a boolean array rather than the final bit vector
    * to avoid race conditions when setting bits. */
   Array<bool> subdiv_display_edges;
+  Array<int> face_dot_vertices;
+  bool has_vert_interp_data = false;
+  bool has_corner_interp_data = false;
 
   /* Lazily initialize a map from vertices to connected edges. */
   Array<int> vert_to_edge_offsets;
@@ -263,8 +266,7 @@ static void loops_of_ptex_get(LoopsOfPtex *loops_of_ptex,
    *
    * TODO(sergey): Get rid of using module on every iteration. */
   const int last_ptex_loop_index = coarse_face.start() +
-                                   (ptex_of_face_index + coarse_face.size() - 1) %
-                                       coarse_face.size();
+                                   (ptex_of_face_index == 0 ? coarse_face.size() - 1 : ptex_of_face_index - 1);
   loops_of_ptex->first_loop = first_ptex_loop_index;
   loops_of_ptex->last_loop = last_ptex_loop_index;
   if (coarse_face.size() == 4) {
@@ -729,6 +731,7 @@ static void loop_interpolation_from_corner(const SubdivMeshContext *ctx,
  * \{ */
 
 struct SubdivMeshTLS {
+  MDeformWeightSet *loose_dvert_mix_buffer = nullptr;
   VerticesForInterpolation *vert_interpolation = nullptr;
   int vert_interpolation_coarse_face_index = -1;
   int vert_interpolation_coarse_corner = -1;
@@ -741,6 +744,8 @@ struct SubdivMeshTLS {
 static void subdiv_mesh_tls_free(void *tls_v)
 {
   SubdivMeshTLS *tls = static_cast<SubdivMeshTLS *>(tls_v);
+  delete tls->loose_dvert_mix_buffer;
+  tls->loose_dvert_mix_buffer = nullptr;
   delete tls->vert_interpolation;
   delete tls->loop_interpolation;
   tls->vert_interpolation = nullptr;
@@ -929,8 +934,13 @@ static bool subdiv_mesh_topology_info(const ForeachContext *foreach_context,
 
   subdiv_mesh_ctx_cache_custom_data_layers(subdiv_context);
   subdiv_mesh_prepare_accumulator(subdiv_context, num_vertices);
-  subdiv_mesh.runtime->subsurf_face_dot_tags.clear();
-  subdiv_mesh.runtime->subsurf_face_dot_tags.resize(num_vertices);
+  subdiv_context->face_dot_vertices = Array<int>(coarse_mesh.faces_num, -1);
+  subdiv_context->has_vert_interp_data = !subdiv_context->coarse_vert_attr_spans.is_empty() ||
+                                          !subdiv_context->coarse_dverts.is_empty() ||
+                                          !subdiv_context->coarse_CD_MVERT_SKIN.is_empty();
+  subdiv_context->has_corner_interp_data = !subdiv_context->coarse_corner_attr_spans.is_empty() ||
+                                            !subdiv_context->coarse_CD_NORMAL.is_empty() ||
+                                            !subdiv_context->coarse_CD_ORIGSPACE_MLOOP.is_empty();
   if (subdiv_context->settings->use_optimal_display) {
     subdiv_context->subdiv_display_edges = Array<bool>(num_edges, false);
   }
@@ -974,15 +984,18 @@ static void subdiv_vert_data_interpolate(const SubdivMeshContext *ctx,
                                          const float u,
                                          const float v)
 {
+  if (!ctx->coarse_vert_origindex.is_empty()) {
+    ctx->subdiv_vert_origindex[subdiv_vert_index] = ORIGINDEX_NONE;
+  }
+  if (!ctx->has_vert_interp_data) {
+    return;
+  }
   const float4 weights = quad_weights_from_uv(u, v);
   mix_attrs(vert_interpolation->vert_data,
             vert_interpolation->vert_indices,
             weights,
             subdiv_vert_index,
             ctx->subdiv_vert_attr_spans);
-  if (!ctx->coarse_vert_origindex.is_empty()) {
-    ctx->subdiv_vert_origindex[subdiv_vert_index] = ORIGINDEX_NONE;
-  }
   if (!ctx->coarse_dverts.is_empty()) {
     ctx->subdiv_dverts[subdiv_vert_index] = mix_deform_verts(vert_interpolation->dverts_data,
                                                              vert_interpolation->vert_indices,
@@ -1020,8 +1033,6 @@ static void evaluate_vert_and_apply_displacement_copy(const SubdivMeshContext *c
   subdiv_position += D;
   /* Evaluate undeformed texture coordinate. */
   subdiv_vert_orco_evaluate(ctx, ptex_face_index, u, v, subdiv_vert_index);
-  /* Remove face-dot flag. This can happen if there is more than one subsurf modifier. */
-  ctx->subdiv_mesh->runtime->subsurf_face_dot_tags[subdiv_vert_index].reset();
 }
 
 static void evaluate_vert_and_apply_displacement_interpolate(
@@ -1111,6 +1122,9 @@ static void subdiv_mesh_ensure_vert_interpolation(SubdivMeshContext *ctx,
                                                   const int coarse_face_index,
                                                   const int coarse_corner)
 {
+  if (!ctx->has_vert_interp_data) {
+    return;
+  }
   const IndexRange coarse_face = ctx->coarse_faces[coarse_face_index];
   if (!tls->vert_interpolation) {
     tls->vert_interpolation = new VerticesForInterpolation(*ctx);
@@ -1158,17 +1172,6 @@ static bool subdiv_mesh_is_center_vert(const IndexRange coarse_face, const float
   return false;
 }
 
-static void subdiv_mesh_tag_center_vert(const IndexRange coarse_face,
-                                        const int subdiv_vert_index,
-                                        const float u,
-                                        const float v,
-                                        Mesh *subdiv_mesh)
-{
-  if (subdiv_mesh_is_center_vert(coarse_face, u, v)) {
-    subdiv_mesh->runtime->subsurf_face_dot_tags[subdiv_vert_index].set();
-  }
-}
-
 static void subdiv_mesh_vert_inner(const ForeachContext *foreach_context,
                                    void *tls_v,
                                    const int ptex_face_index,
@@ -1182,11 +1185,13 @@ static void subdiv_mesh_vert_inner(const ForeachContext *foreach_context,
   SubdivMeshTLS *tls = static_cast<SubdivMeshTLS *>(tls_v);
   Subdiv *subdiv = ctx->subdiv;
   const IndexRange coarse_face = ctx->coarse_faces[coarse_face_index];
-  Mesh *subdiv_mesh = ctx->subdiv_mesh;
   subdiv_mesh_ensure_vert_interpolation(ctx, tls, coarse_face_index, coarse_corner);
   subdiv_vert_data_interpolate(ctx, subdiv_vert_index, tls->vert_interpolation, u, v);
   ctx->subdiv_positions[subdiv_vert_index] = eval_final_point(subdiv, ptex_face_index, u, v);
-  subdiv_mesh_tag_center_vert(coarse_face, subdiv_vert_index, u, v, subdiv_mesh);
+  if (subdiv_mesh_is_center_vert(coarse_face, u, v)) {
+    /* Each coarse face owns its center vertex. Pack the final bits after the parallel traversal. */
+    ctx->face_dot_vertices[coarse_face_index] = subdiv_vert_index;
+  }
   subdiv_vert_orco_evaluate(ctx, ptex_face_index, u, v, subdiv_vert_index);
 }
 
@@ -1249,6 +1254,9 @@ static void subdiv_interpolate_corner_data(const SubdivMeshContext *ctx,
                                            const float u,
                                            const float v)
 {
+  if (!ctx->has_corner_interp_data) {
+    return;
+  }
   const float4 weights = quad_weights_from_uv(u, v);
   mix_attrs(loop_interpolation->corner_data,
             loop_interpolation->loop_indices,
@@ -1286,6 +1294,9 @@ static void subdiv_mesh_ensure_loop_interpolation(SubdivMeshContext *ctx,
                                                   const int coarse_face_index,
                                                   const int coarse_corner)
 {
+  if (!ctx->has_corner_interp_data) {
+    return;
+  }
   const IndexRange coarse_face = ctx->coarse_faces[coarse_face_index];
   if (!tls->loop_interpolation) {
     tls->loop_interpolation = new LoopsForInterpolation(*ctx);
@@ -1432,6 +1443,7 @@ float3 mesh_interpolate_position_on_edge(const Span<float3> coarse_positions,
 }
 
 static void subdiv_mesh_vert_of_loose_edge_interpolate(SubdivMeshContext *ctx,
+                                                       SubdivMeshTLS *tls,
                                                        const int2 &coarse_edge,
                                                        const float u,
                                                        const int subdiv_vert_index)
@@ -1449,9 +1461,11 @@ static void subdiv_mesh_vert_of_loose_edge_interpolate(SubdivMeshContext *ctx,
     ctx->subdiv_vert_origindex[subdiv_vert_index] = ORIGINDEX_NONE;
   }
   if (!ctx->coarse_dverts.is_empty()) {
-    MDeformWeightSet dvert_mix_buffer;
+    if (!tls->loose_dvert_mix_buffer) {
+      tls->loose_dvert_mix_buffer = new MDeformWeightSet;
+    }
     ctx->subdiv_dverts[subdiv_vert_index] = mix_deform_verts(
-        ctx->coarse_dverts, coarse_vert_indices, {1.0f - u, u}, dvert_mix_buffer);
+        ctx->coarse_dverts, coarse_vert_indices, {1.0f - u, u}, *tls->loose_dvert_mix_buffer);
   }
   if (!ctx->coarse_CD_MVERT_SKIN.is_empty()) {
     ctx->subdiv_CD_MVERT_SKIN[subdiv_vert_index] = mix_CD_MVERT_SKIN(
@@ -1460,7 +1474,7 @@ static void subdiv_mesh_vert_of_loose_edge_interpolate(SubdivMeshContext *ctx,
 }
 
 static void subdiv_mesh_vert_of_loose_edge(const ForeachContext *foreach_context,
-                                           void * /*tls*/,
+                                           void *tls_v,
                                            const int coarse_edge_index,
                                            const float u,
                                            const int subdiv_vert_index)
@@ -1472,7 +1486,8 @@ static void subdiv_mesh_vert_of_loose_edge(const ForeachContext *foreach_context
   /* Interpolate custom data when not an end point.
    * This data has already been copied from the original vertex by #subdiv_mesh_vert_loose. */
   if (!ELEM(u, 0.0, 1.0)) {
-    subdiv_mesh_vert_of_loose_edge_interpolate(ctx, coarse_edge, u, subdiv_vert_index);
+    subdiv_mesh_vert_of_loose_edge_interpolate(
+        ctx, static_cast<SubdivMeshTLS *>(tls_v), coarse_edge, u, subdiv_vert_index);
   }
   /* Interpolate coordinate. */
   ctx->subdiv_positions[subdiv_vert_index] = mesh_interpolate_position_on_edge(
@@ -1569,6 +1584,15 @@ Mesh *subdiv_to_mesh(Subdiv *subdiv, const ToMeshSettings *settings, const Mesh 
    * normal calculation. Since vertex normals are supposed to be a consistent cache, don't bother
    * calculating them here. The work may have been pointless anyway if the mesh is deformed or
    * changed afterwards. */
+
+  BitVector<> &face_dot_tags = result->runtime->subsurf_face_dot_tags;
+  face_dot_tags.clear();
+  face_dot_tags.resize(result->verts_num);
+  for (const int vertex : subdiv_context.face_dot_vertices) {
+    if (vertex != -1) {
+      face_dot_tags[vertex].set();
+    }
+  }
 
   /* Move the optimal display edge array to the final bit vector. */
   if (!subdiv_context.subdiv_display_edges.is_empty()) {

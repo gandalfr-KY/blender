@@ -160,29 +160,29 @@ gpu::VertBufPtr extract_tangents(const MeshRenderData &mr,
 
   if (use_hq) {
     MutableSpan tan_data = vbo->data<short4>();
-    int vbo_index = 0;
     for (const int i : tangents.index_range()) {
       const Span<float4> layer_data = tangents[i];
-      for (int corner = 0; corner < mr.corners_num; corner++) {
-        tan_data[vbo_index] = gpu::convert_normal<short4>(float3(layer_data[corner]));
-        tan_data[vbo_index].w = (layer_data[corner][3] > 0.0f) ? SHRT_MAX : SHRT_MIN;
-        vbo_index++;
-      }
+      threading::parallel_for(layer_data.index_range(), 4096, [&](const IndexRange range) {
+        for (const int corner : range) {
+          const int vbo_index = i * mr.corners_num + corner;
+          tan_data[vbo_index] = gpu::convert_normal<short4>(float3(layer_data[corner]));
+          tan_data[vbo_index].w = (layer_data[corner][3] > 0.0f) ? SHRT_MAX : SHRT_MIN;
+        }
+      });
     }
-    BLI_assert(vbo_index == tan_data.size());
   }
   else {
     MutableSpan tan_data = vbo->data<gpu::PackedNormal>();
-    int vbo_index = 0;
     for (const int i : tangents.index_range()) {
       const Span<float4> layer_data = tangents[i];
-      for (int corner = 0; corner < mr.corners_num; corner++) {
-        tan_data[vbo_index] = gpu::convert_normal<gpu::PackedNormal>(float3(layer_data[corner]));
-        tan_data[vbo_index].w = (layer_data[corner][3] > 0.0f) ? 1 : -2;
-        vbo_index++;
-      }
+      threading::parallel_for(layer_data.index_range(), 4096, [&](const IndexRange range) {
+        for (const int corner : range) {
+          const int vbo_index = i * mr.corners_num + corner;
+          tan_data[vbo_index] = gpu::convert_normal<gpu::PackedNormal>(float3(layer_data[corner]));
+          tan_data[vbo_index].w = (layer_data[corner][3] > 0.0f) ? 1 : -2;
+        }
+      });
     }
-    BLI_assert(vbo_index == tan_data.size());
   }
 
   return vbo;
