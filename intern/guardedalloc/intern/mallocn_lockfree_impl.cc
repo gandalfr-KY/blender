@@ -8,7 +8,6 @@
  * Memory allocation which keeps track on allocated memory counters
  */
 
-#include <algorithm>
 #include <stdarg.h>
 #include <stdio.h> /* printf */
 #include <stdlib.h>
@@ -205,51 +204,6 @@ void *MEM_lockfree_dupallocN(const void *vmemh)
   return newp;
 }
 
-static void *realloc_unaligned(void *ptr, size_t len, const char *name, bool zero_tail)
-{
-  MemHead *head = MEMHEAD_FROM_PTR(ptr);
-  const size_t old_len = MEMHEAD_LEN(head);
-  MemHead *resized = nullptr;
-  if (len <= size_t(-1) - sizeof(MemHead) - 3) {
-    resized = static_cast<MemHead *>(realloc(head, sizeof(MemHead) + SIZET_ALIGN_4(len)));
-  }
-  if (UNLIKELY(!resized)) {
-    print_error("Realloc returns null: len=" SIZET_FORMAT " in %s, total " SIZET_FORMAT "\n",
-                SIZET_ARG(len),
-                name,
-                memory_usage_current());
-    /* Match the guarded allocator: MEM realloc consumes the old block on failure. */
-    MEM_lockfree_freeN(ptr, DestructorType::Trivial);
-    return nullptr;
-  }
-
-  if (UNLIKELY(leak_detector_has_run)) {
-    print_error("%s\n", free_after_leak_detection_message);
-  }
-  resized->len = SIZET_ALIGN_4(len);
-  if (resized->len != old_len) {
-    memory_usage_block_free(old_len);
-    memory_usage_block_alloc(resized->len);
-  }
-  char *data = reinterpret_cast<char *>(PTR_FROM_MEMHEAD(resized));
-  if (zero_tail) {
-    const size_t zero_start = std::min(len, old_len);
-    memset(data + zero_start, 0, resized->len - zero_start);
-  }
-  else if (len > old_len && UNLIKELY(malloc_debug_memset)) {
-    memset(data + old_len, 255, resized->len - old_len);
-  }
-#ifdef WITH_MEM_VALGRIND
-  if (malloc_debug_memset && !zero_tail && len > old_len) {
-    VALGRIND_MAKE_MEM_UNDEFINED(data + old_len, len - old_len);
-  }
-  if (resized->len > len) {
-    VALGRIND_MAKE_MEM_DEFINED(data + len, resized->len - len);
-  }
-#endif
-  return data;
-}
-
 void *MEM_lockfree_reallocN_id(void *vmemh, size_t len, const char *str)
 {
   void *newp = nullptr;
@@ -266,7 +220,7 @@ void *MEM_lockfree_reallocN_id(void *vmemh, size_t len, const char *str)
     }
 
     if (LIKELY(!MEMHEAD_IS_ALIGNED(memh))) {
-      return realloc_unaligned(vmemh, len, "realloc", false);
+      newp = MEM_lockfree_mallocN(len, "realloc");
     }
     else {
       const MemHeadAligned *memh_aligned = MEMHEAD_ALIGNED_FROM_PTR(vmemh);
@@ -310,7 +264,7 @@ void *MEM_lockfree_recallocN_id(void *vmemh, size_t len, const char *str)
     }
 
     if (LIKELY(!MEMHEAD_IS_ALIGNED(memh))) {
-      return realloc_unaligned(vmemh, len, "recalloc", true);
+      newp = MEM_lockfree_mallocN(len, "recalloc");
     }
     else {
       const MemHeadAligned *memh_aligned = MEMHEAD_ALIGNED_FROM_PTR(vmemh);
@@ -319,9 +273,19 @@ void *MEM_lockfree_recallocN_id(void *vmemh, size_t len, const char *str)
     }
 
     if (newp) {
-      const size_t copy_len = std::min(len, old_len);
-      memcpy(newp, vmemh, copy_len);
-      memset(static_cast<char *>(newp) + copy_len, 0, SIZET_ALIGN_4(len) - copy_len);
+      if (len < old_len) {
+        /* shrink */
+        memcpy(newp, vmemh, len);
+      }
+      else {
+        memcpy(newp, vmemh, old_len);
+
+        if (len > old_len) {
+          /* grow */
+          /* zero new bytes */
+          memset(((char *)newp) + old_len, 0, len - old_len);
+        }
+      }
     }
 
     MEM_lockfree_freeN(vmemh, DestructorType::Trivial);

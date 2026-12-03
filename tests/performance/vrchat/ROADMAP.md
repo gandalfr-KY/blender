@@ -129,8 +129,6 @@ Phase 1〜4 で採用した 9 件の `BLENDER_VRCHAT_OPT_*` 最適化は、す�
 
 **進捗ステータス**　実装・採否判定済み。
 
-採用した最適化はすべてデフォルトで有効。A/B テストやトラブルシューティングでは、対象の環境変数に `=0` を指定すると個別に無効にできる（例 `BLENDER_VRCHAT_OPT_MODE_SET_FAST_PATH=0`）。
-
 ### Phase 5 — MCP の基本操作
 
 - `BLENDER_VRCHAT_OPT_MODE_SET_FAST_PATH`（`d2b000e8`）。EditMode で頂点の対応が変わらない場合の再マッピング（`bmesh_mesh_convert.cc`）と、対象外のメッシュの編集モード終了処理（`object_edit.cc`）を省く。不要な $O(N)$ 処理を除去し、`mode_set_20x` は最大 **−5.8%**。
