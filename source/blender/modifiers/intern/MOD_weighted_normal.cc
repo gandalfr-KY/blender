@@ -6,7 +6,13 @@
  * \ingroup modifiers
  */
 
+#include <algorithm>
+#include <cstdlib>
+#include <cstring>
+
 #include "MEM_guardedalloc.h"
+
+#include "BLI_array.hh"
 
 #include "BLI_array_utils.hh"
 #include "BLI_math_vector.h"
@@ -54,6 +60,44 @@ static int modepair_cmp_by_val_inverse(const void *p1, const void *p2)
   return (r1->val < r2->val) ? 1 : ((r1->val > r2->val) ? -1 : 0);
 }
 
+static bool use_weighted_normal_local_sort()
+{
+  static const bool enabled = [] {
+    const char *value = std::getenv("BLENDER_VRCHAT_OPT_WEIGHTED_NORMAL_LOCAL_SORT");
+    return value == nullptr || std::strcmp(value, "0") != 0;
+  }();
+  return enabled;
+}
+
+static void sort_mode_pairs(ModePair *pairs, const int64_t size)
+{
+  if (use_weighted_normal_local_sort()) {
+    if (size < 2) {
+      return;
+    }
+
+    /* Equal keys can contribute to the same normal, so keep the legacy qsort order
+     * whenever a strict monotonic ordering cannot be established. */
+    const bool descending = pairs[0].val > pairs[1].val;
+    int64_t i = 1;
+    for (; i < size; i++) {
+      const float previous = pairs[i - 1].val;
+      const float current = pairs[i].val;
+      if (!(descending ? previous > current : previous < current)) {
+        break;
+      }
+    }
+    if (i == size) {
+      if (!descending) {
+        std::reverse(pairs, pairs + size);
+      }
+      return;
+    }
+  }
+
+  qsort(pairs, size, sizeof(*pairs), modepair_cmp_by_val_inverse);
+}
+
 /* There will be one of those per vertex
  * (simple case, computing one normal per vertex), or per smooth fan. */
 struct WeightedNormalDataAggregateItem {
@@ -97,6 +141,7 @@ struct WeightedNormalData {
   Span<WeightedNormalDataAggregateItem> items_data;
 
   ModePair *mode_pair;
+  MutableSpan<int8_t> vertex_group_membership;
 };
 
 /**
@@ -137,14 +182,22 @@ static void aggregate_item_normal(WeightedNormalModifierData *wnmd,
 
   float *cached_inverse_powers_of_weight = wn_data->cached_inverse_powers_of_weight;
 
-  const bool has_vgroup = dvert != nullptr;
-  const bool vert_of_group = has_vgroup &&
-                             BKE_defvert_find_index(&dvert[mv_index], defgrp_index) != nullptr;
-
-  if (has_vgroup &&
-      ((vert_of_group && use_invert_vgroup) || (!vert_of_group && !use_invert_vgroup)))
-  {
-    return;
+  if (dvert != nullptr) {
+    MutableSpan<int8_t> membership = wn_data->vertex_group_membership;
+    bool vert_of_group;
+    if (membership.is_empty()) {
+      vert_of_group = BKE_defvert_find_index(&dvert[mv_index], defgrp_index) != nullptr;
+    }
+    else {
+      int8_t &cached_membership = membership[mv_index];
+      if (cached_membership == -1) {
+        cached_membership = BKE_defvert_find_index(&dvert[mv_index], defgrp_index) != nullptr;
+      }
+      vert_of_group = cached_membership != 0;
+    }
+    if (vert_of_group == use_invert_vgroup) {
+      return;
+    }
   }
 
   if (use_face_influence && !check_item_face_strength(wn_data, item_data, face_index)) {
@@ -204,6 +257,10 @@ static void apply_weights_vertex_normal(WeightedNormalModifierData *wnmd,
                                   bool(face_strength);
   const bool has_vgroup = dvert != nullptr;
 
+  const bool optimize = use_weighted_normal_local_sort();
+  Array<int8_t> vertex_group_membership(optimize && has_vgroup ? verts_num : 0, int8_t(-1));
+  wn_data->vertex_group_membership = vertex_group_membership;
+
   Array<float3> corner_normals;
 
   Array<WeightedNormalDataAggregateItem> items_data;
@@ -231,8 +288,10 @@ static void apply_weights_vertex_normal(WeightedNormalModifierData *wnmd,
     WeightedNormalDataAggregateItem start_item{};
     start_item.curr_strength = FACE_STRENGTH_WEAK;
     items_data = Array<WeightedNormalDataAggregateItem>(verts_num, start_item);
-    lnors_spacearr.corner_space_indices.reinitialize(corner_verts.size());
-    array_utils::fill_index_range<int>(lnors_spacearr.corner_space_indices);
+    if (!optimize) {
+      lnors_spacearr.corner_space_indices.reinitialize(corner_verts.size());
+      array_utils::fill_index_range<int>(lnors_spacearr.corner_space_indices);
+    }
   }
   wn_data->items_data = items_data;
 
@@ -244,7 +303,7 @@ static void apply_weights_vertex_normal(WeightedNormalModifierData *wnmd,
 
         for (const int corner : faces[face_index]) {
           const int mv_index = corner_verts[corner];
-          const int space_index = lnors_spacearr.corner_space_indices[corner];
+          const int space_index = keep_sharp ? lnors_spacearr.corner_space_indices[corner] : 0;
 
           WeightedNormalDataAggregateItem *item_data = keep_sharp ? &items_data[space_index] :
                                                                     &items_data[mv_index];
@@ -259,7 +318,7 @@ static void apply_weights_vertex_normal(WeightedNormalModifierData *wnmd,
       for (int i = 0; i < corner_verts.size(); i++) {
         const int corner = mode_pair[i].index;
         const float ml_val = mode_pair[i].val;
-        const int space_index = lnors_spacearr.corner_space_indices[corner];
+        const int space_index = keep_sharp ? lnors_spacearr.corner_space_indices[corner] : 0;
 
         const int face_index = loop_to_face[corner];
         const int mv_index = corner_verts[corner];
@@ -384,7 +443,7 @@ static void wn_face_area(WeightedNormalModifierData *wnmd, WeightedNormalData *w
     f_area[i].index = i;
   }
 
-  qsort(face_area, faces.size(), sizeof(*face_area), modepair_cmp_by_val_inverse);
+  sort_mode_pairs(face_area, faces.size());
 
   wn_data->mode_pair = face_area;
   apply_weights_vertex_normal(wnmd, wn_data);
@@ -415,7 +474,7 @@ static void wn_corner_angle(WeightedNormalModifierData *wnmd, WeightedNormalData
     MEM_delete(index_angle);
   }
 
-  qsort(corner_angle, corner_verts.size(), sizeof(*corner_angle), modepair_cmp_by_val_inverse);
+  sort_mode_pairs(corner_angle, corner_verts.size());
 
   wn_data->mode_pair = corner_angle;
   apply_weights_vertex_normal(wnmd, wn_data);
@@ -448,7 +507,7 @@ static void wn_face_with_angle(WeightedNormalModifierData *wnmd, WeightedNormalD
     MEM_delete(index_angle);
   }
 
-  qsort(combined, corner_verts.size(), sizeof(*combined), modepair_cmp_by_val_inverse);
+  sort_mode_pairs(combined, corner_verts.size());
 
   wn_data->mode_pair = combined;
   apply_weights_vertex_normal(wnmd, wn_data);
