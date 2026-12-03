@@ -85,6 +85,7 @@
 #include "BLI_index_range.hh"
 #include "BLI_listbase.h"
 #include "BLI_math_vector.h"
+#include "BLI_path_utils.hh"
 #include "BLI_span.hh"
 #include "BLI_string.h"
 #include "BLI_string_ref.hh"
@@ -1117,6 +1118,18 @@ static void bmesh_to_mesh_calc_object_remap(Main &bmain,
                                             BMesh &bm,
                                             const int old_totvert)
 {
+  static const bool fast_path = [] {
+    const char *value = BLI_getenv("BLENDER_VRCHAT_OPT_MODE_SET_FAST_PATH");
+    return !(value && STREQ(value, "0"));
+  }();
+  /* Without stored original indices, the fallback map pairs each old index with the vertex
+   * at that same index. If all old indices still exist, no hook or vertex parent can change. */
+  if (fast_path && bm.totvert >= old_totvert &&
+      !CustomData_has_layer(&bm.vdata, CD_SHAPE_KEYINDEX))
+  {
+    return;
+  }
+
   BMVert **vertMap = nullptr;
   BMVert *eve;
 
