@@ -7,11 +7,15 @@
  */
 
 #include <cmath>
+#include <cstdlib>
+#include <type_traits>
 
 #include "MEM_guardedalloc.h"
 
+#include "BLI_bit_vector.hh"
 #include "BLI_math_base.h"
 #include "BLI_utildefines.h"
+#include "BLI_vector.hh"
 
 #include "IMB_filter.hh"
 #include "IMB_imbuf.hh"
@@ -200,8 +204,117 @@ static int check_pixel_assigned(
   return res;
 }
 
+template<typename Channel>
+static void filter_extend_masked_frontier(
+    Channel *pixels, char *mask, const int width, const int height, const int filter)
+{
+  const int64_t size = int64_t(width) * height;
+  Vector<int64_t> current, next;
+
+  /* Find the first layer without storing the interior of the source regions. */
+  for (int y = 0; y < height; y++) {
+    for (int x = 0; x < width; x++) {
+      const int64_t index = int64_t(y) * width + x;
+      if (mask[index] == 0 &&
+          ((x > 0 && mask[index - 1]) || (x + 1 < width && mask[index + 1]) ||
+           (y > 0 && mask[index - width]) || (y + 1 < height && mask[index + width])))
+      {
+        current.append(index);
+      }
+    }
+  }
+
+  BitVector<> queued;
+  if (filter > 1 && !current.is_empty()) {
+    queued.resize(size, false);
+  }
+
+  for (int layer = 0; layer < filter && !current.is_empty(); layer++) {
+    /* Only earlier layers have a nonzero mask. Writing colors in place is safe until the
+     * whole layer is committed, even when two pixels in this frontier are neighbors. */
+    for (const int64_t index : current) {
+      const int x = index % width;
+      const int y = index / width;
+      float acc[4] = {};
+      float wsum = 0.0f;
+      /* Match the legacy filter's column-first accumulation order. */
+      for (int dx = -1; dx <= 1; dx++) {
+        for (int dy = -1; dy <= 1; dy++) {
+          if ((dx == 0 && dy == 0) || x + dx < 0 || x + dx >= width || y + dy < 0 ||
+              y + dy >= height)
+          {
+            continue;
+          }
+          const int64_t neighbor = index + int64_t(dy) * width + dx;
+          if (mask[neighbor] == 0) {
+            continue;
+          }
+          const float weight = (dx == 0 || dy == 0) ? 2.0f : 1.0f;
+          wsum += weight;
+          for (int c = 0; c < 4; c++) {
+            acc[c] += weight * float(pixels[4 * neighbor + c]);
+          }
+        }
+      }
+      for (int c = 0; c < 4; c++) {
+        const float color = acc[c] / wsum;
+        if constexpr (std::is_same_v<Channel, float>) {
+          pixels[4 * index + c] = color;
+        }
+        else {
+          pixels[4 * index + c] = color > 255 ? 255 : (color < 0 ? 0 : uchar(roundf(color)));
+        }
+      }
+    }
+    for (const int64_t index : current) {
+      mask[index] = FILTER_MASK_MARGIN;
+    }
+    if (layer + 1 == filter) {
+      break;
+    }
+
+    const auto enqueue = [&](const int64_t index) {
+      if (mask[index] == 0 && !queued[index]) {
+        queued[index].set();
+        next.append(index);
+      }
+    };
+    for (const int64_t index : current) {
+      const int x = index % width;
+      if (x > 0) {
+        enqueue(index - 1);
+      }
+      if (x + 1 < width) {
+        enqueue(index + 1);
+      }
+      if (index >= width) {
+        enqueue(index - width);
+      }
+      if (index + width < size) {
+        enqueue(index + width);
+      }
+    }
+    std::swap(next, current);
+    next.clear();
+  }
+}
+
 void IMB_filter_extend(ImBuf *ibuf, char *mask, int filter)
 {
+  static const bool use_frontier = [] {
+    const char *value = std::getenv("BLENDER_VRCHAT_OPT_BAKE_MARGIN_FRONTIER");
+    return value && value[0] == '1' && value[1] == '\0';
+  }();
+  if (use_frontier && mask && filter > 0) {
+    if (float *pixels = ibuf->float_data_for_write()) {
+      filter_extend_masked_frontier(pixels, mask, ibuf->x, ibuf->y, filter);
+    }
+    else {
+      filter_extend_masked_frontier(ibuf->byte_data_for_write(), mask, ibuf->x, ibuf->y, filter);
+    }
+    return;
+  }
+
   const int width = ibuf->x;
   const int height = ibuf->y;
   const int depth = 4; /* always 4 channels */
