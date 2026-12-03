@@ -7,6 +7,10 @@
  */
 
 #include <algorithm>
+#include <cstdlib>
+#include <cstring>
+
+#include "BLI_array.hh"
 
 #include "BLI_math_matrix.h"
 #include "BLI_math_vector.h"
@@ -357,11 +361,35 @@ Mesh *MOD_solidify_nonmanifold_modifyMesh(ModifierData *md,
       const float merge_tolerance_sqr = smd->merge_tolerance * smd->merge_tolerance;
       uint *combined_verts = MEM_new_array_zeroed<uint>(verts_num, __func__);
 
+      static const bool use_collapse_adjacency = [] {
+        const char *value = std::getenv("BLENDER_VRCHAT_OPT_SOLIDIFY_COLLAPSE_ADJACENCY");
+        return value == nullptr || std::strcmp(value, "0") != 0;
+      }();
+
+      /* Splice endpoint incidences in constant time when two components join.
+       * Deleted and internal edges are filtered when testing a collapse. */
+      struct IncidenceList {
+        int64_t first = -1;
+        int64_t last = -1;
+      };
+      Array<IncidenceList> incidences;
+      Array<int64_t> next_incidence;
+      const auto mapped_vert = [&](uint vert) {
+        if (!use_collapse_adjacency) {
+          return vm[vert];
+        }
+        while (vm[vert] != vert) {
+          vm[vert] = vm[vm[vert]];
+          vert = vm[vert];
+        }
+        return vert;
+      };
+
       for (uint i = 0; i < edges_num; i++) {
         const int2 &edge = orig_edges[i];
         if (edge_adj_faces_len[i] > 0) {
-          uint v1 = vm[edge[0]];
-          uint v2 = vm[edge[1]];
+          uint v1 = mapped_vert(edge[0]);
+          uint v2 = mapped_vert(edge[1]);
           if (v1 == v2) {
             continue;
           }
@@ -374,13 +402,32 @@ Mesh *MOD_solidify_nonmanifold_modifyMesh(ModifierData *md,
 
           if (orig_edge_lengths[i] <= merge_tolerance_sqr) {
             /* Merge verts. But first check if that would create a higher face count. */
-            /* This check is very slow. It would need the vertex edge links to get
-             * accelerated that are not yet available at this point. */
-            bool can_merge = true;
-            for (uint k = 0; k < edges_num && can_merge; k++) {
-              if (k != i && edge_adj_faces_len[k] > 0 &&
-                  (ELEM(vm[orig_edges[k][0]], v1, v2) != ELEM(vm[orig_edges[k][1]], v1, v2)))
-              {
+            if (use_collapse_adjacency && incidences.is_empty()) {
+              incidences.reinitialize(verts_num);
+              next_incidence.reinitialize(int64_t(edges_num) * 2);
+              for (uint k = 0; k < edges_num; k++) {
+                if (edge_adj_faces_len[k] == 0) {
+                  continue;
+                }
+                for (int endpoint = 0; endpoint < 2; endpoint++) {
+                  const int64_t index = int64_t(k) * 2 + endpoint;
+                  IncidenceList &list = incidences[orig_edges[k][endpoint]];
+                  next_incidence[index] = list.first;
+                  list.first = index;
+                  if (list.last == -1) {
+                    list.last = index;
+                  }
+                }
+              }
+            }
+            const auto edge_allows_merge = [&](const uint k) {
+              bool can_merge = true;
+              if (k != i && edge_adj_faces_len[k] > 0) {
+                const uint a = mapped_vert(orig_edges[k][0]);
+                const uint b = mapped_vert(orig_edges[k][1]);
+                if (ELEM(a, v1, v2) == ELEM(b, v1, v2)) {
+                  return true;
+                }
                 for (uint j = 0; j < edge_adj_faces[k]->faces_len && can_merge; j++) {
                   const IndexRange face = orig_faces[edge_adj_faces[k]->faces[j]];
                   uint changes = 0;
@@ -404,8 +451,8 @@ Mesh *MOD_solidify_nonmanifold_modifyMesh(ModifierData *md,
 
                   int cur = face.size() - 1;
                   for (int next = 0; next < face.size() && changes <= 2; next++) {
-                    uint cur_v = vm[orig_corner_verts[face[cur]]];
-                    uint next_v = vm[orig_corner_verts[face[next]]];
+                    uint cur_v = mapped_vert(orig_corner_verts[face[cur]]);
+                    uint next_v = mapped_vert(orig_corner_verts[face[next]]);
                     changes += (ELEM(cur_v, v1, v2) != ELEM(next_v, v1, v2));
                     if (!ELEM(cur_v, v1, v2)) {
                       if (unique_other_vert == MOD_SOLIDIFY_EMPTY_TAG) {
@@ -421,6 +468,24 @@ Mesh *MOD_solidify_nonmanifold_modifyMesh(ModifierData *md,
                               !(changes == 2 && has_multiple_unique_others == false);
                 }
               }
+              return can_merge;
+            };
+
+            /* Each face check independently vetoes the same proposed collapse. */
+            bool can_merge = true;
+            if (use_collapse_adjacency) {
+              for (const uint vert : {v1, v2}) {
+                for (int64_t index = incidences[vert].first; index != -1 && can_merge;
+                     index = next_incidence[index])
+                {
+                  can_merge = edge_allows_merge(uint(index / 2));
+                }
+              }
+            }
+            else {
+              for (uint k = 0; k < edges_num && can_merge; k++) {
+                can_merge = edge_allows_merge(k);
+              }
             }
 
             if (!can_merge) {
@@ -434,9 +499,25 @@ Mesh *MOD_solidify_nonmanifold_modifyMesh(ModifierData *md,
                       (combined_verts[v2] + 1) /
                           float(combined_verts[v1] + combined_verts[v2] + 2));
             add_v3_v3(orig_mvert_co[v1], edgedir);
-            for (uint j = v2; j < verts_num; j++) {
-              if (vm[j] == v2) {
-                vm[j] = v1;
+            if (use_collapse_adjacency) {
+              vm[v2] = v1;
+              IncidenceList &keep = incidences[v1];
+              const IncidenceList &removed = incidences[v2];
+              if (removed.last != -1) {
+                if (keep.last != -1) {
+                  next_incidence[keep.last] = removed.first;
+                }
+                else {
+                  keep.first = removed.first;
+                }
+                keep.last = removed.last;
+              }
+            }
+            else {
+              for (uint j = v2; j < verts_num; j++) {
+                if (vm[j] == v2) {
+                  vm[j] = v1;
+                }
               }
             }
             vert_adj_edges_len[v1] += vert_adj_edges_len[v2];
@@ -458,6 +539,13 @@ Mesh *MOD_solidify_nonmanifold_modifyMesh(ModifierData *md,
             vert_adj_edges_len[v1]++;
             vert_adj_edges_len[v2]++;
           }
+        }
+      }
+      if (!incidences.is_empty()) {
+        /* Restore the flat downstream mapping. Collapses always keep the smaller index,
+         * so each parent has already been flattened when its children are processed. */
+        for (uint vert = 0; vert < verts_num; vert++) {
+          vm[vert] = vm[vm[vert]];
         }
       }
       /* remove zero faces in a second pass */
