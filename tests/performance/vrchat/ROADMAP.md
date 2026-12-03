@@ -253,3 +253,45 @@ Phase 1〜4 で採用した 9 件の `BLENDER_VRCHAT_OPT_*` 最適化は、す�
 - `source/blender/geometry/intern/uv_pack.cc` では、UDIM 番号が大きい場合の float32 の丸め誤差に対応するため、`IslandOverlapIndex::bounds()` を `std::nextafterf` で外側に 1 ULP 広げた。
 - `source/blender/blenkernel/intern/collection.cc` で空コレクションの再構築を修正し、`lib_remap.cc` では `VectorSet` で `node_destinations` の重複を除いた。`main.cc` の `BKE_main_clear` にオフスクリーンプールの無効化を追加し、`gpu_framebuffer.cc` では深度フレームバッファの共有を確認した。
 - `gpu_memory_budget.cc` では終了時の `FreeLibrary` 呼び出しを省いた。`vk_context.cc` では Vulkan のステージング領域の圧迫に関する OS/DXGI チェックに時間間隔を設け、フラッシュ後にチェックの状態をリセットする。`MOD_weighted_normal.cc` ではヒット率の低い `sort_mode_pairs` を廃止し、`BLI_kdtree.hh` では不要な `nodes[i].d` スロットの復元を削除した。
+
+## Wave 5 (Deep Kernel / SIMD / Cache Layout / Delta Undo / Native C++ I/O)
+
+**進捗ステータス**　`vrchat/world-performance` で 6 件を採用。
+
+### 設計方針
+
+- `BLENDER_VRCHAT_OPT_*` の A/B フラグは 0 件とし、本番コードは単一パスで実装した。デプロイ済みの Wave 4 クリーンバイナリと Wave 5 候補バイナリを交互に各 3 回実行し、中央値で直接比較した。
+- SIMD は `BLI_simd_vec.hh` を使い、`/arch:AVX2 /fp:precise` を対象の翻訳単位（TU）に限定した。`BLI_cpu_support_avx2()` で実行時に CPUID／OSXSAVE／XGETBV を確認し、SSE2 とスカラーのフォールバックを維持して移植性を確保した。
+- 各コンポーネントで最大 3 回の反復プロファイリングを行った。Codex（`gpt-6.2-astra`）の先行レビューと Antigravity（`gemini-4-neon`）の最終監査を経て、High／Medium／Low の全指摘を解消した。
+
+### 採用コミットと 3 反復の A/B 中央値
+
+計測値は Wave 4 クリーンベースライン → Wave 5 候補の順に示す。
+
+1. `29a42094`。`BLI_simd_vec` と `BLI_cpu_support_avx2()` を追加し、`bounds::min_max` と `math_matrix` を 3 ベクタのシャッフルなし AVX2 で処理する。`BLI_kdopbvh` の BVH8 を 64 B 境界に整列した SoA にし、クエリごとの反復走査に AVX2／SSE2 を使う。
+   - `mesh_transform_bounds_262k_12x` は 2.97 → 1.51 ms（**−49.2%、1.97 倍速**、ビット単位で一致）。
+   - `bvh_raycast_50k` は 69.80 → 51.33 ms（**−26.5%、1.36 倍速**、ビット単位で一致）。
+   - `bvh_nearest_50k` は 381.92 → 291.31 ms（**−23.7%、1.31 倍速**、距離誤差 `0.0`）。
+   - `shrinkwrap_14k_to_51k` は 27.77 → 24.31 ms（**−12.5%**）。
+   - `bvh_range_10k` は 129.86 → 125.74 ms（**−3.2%**、件数とハッシュが完全一致）。
+2. `df67058d`。`ImBuf` の行スケジュールを事前計算し、AVX2 スケーリングを行単位で並列化する。4 ピクセルのパック変換と sRGB LUT を使い、`guardedalloc` にロックフリーのネイティブ `realloc` を導入する。
+   - `imb_scale_up_byte_1k_4k` は 246.07 → 75.23 ms（**−69.4%、3.27 倍速**、ビット単位で一致、2 → N の拡大で縦横対称）。
+   - `imb_scale_down_byte_4k` は 80.57 → 42.43 ms（**−47.3%、1.90 倍速**、ビット単位で一致）。
+   - `imb_scale_down_float_4k` は 61.74 → 50.97 ms（**−17.4%**、ビット単位で一致）。
+3. `9fce46cd`。`uv_pack` の `trace_triangle_blocked` を 8 要素幅の AVX2／SSE2 で処理し、L2 に収まる 83.2 KB の `uint64_t` 型 `active_mask_` を使う。
+   - `uv_pack_400_merge_overlap` は 4004.73 → 1726.23 ms（**−56.9%、2.32 倍速**、ビット単位で一致、UV 誤差 `0.0`）。
+   - `uv_pack_350_concave_any` は 3133.42 → 1422.74 ms（**−54.6%、2.20 倍速**、ビット単位で一致）。
+   - `uv_pack_600_concave_cardinal` は 2061.08 → 1181.08 ms（**−42.7%、1.75 倍速**、ビット単位で一致）。
+4. `7ec211f3`。MemFile Undo の差分復元（Aggressive Delta MemFile Undo Restore、Tier 1〜3）で Depsgraph の関係を再利用し、未変更 ID の連続区間を読み飛ばし、`DNA1` を借用する。参照カウントとベースを差分同期し、安全に処理できる 17 種のモディファイアと `ID_ME` のジオメトリ差分に対応する。
+   - 4,015 オブジェクトのシーンで Bevel モディファイア付きの `BenchmarkTarget` を操作したとき、`undo_pop_8x` は 1178.97 → 154.37 ms（**−86.9%、7.64 倍速**、1 回あたり 19.3 ms）。
+   - `redo_8x` は 1198.24 → 150.79 ms（**−87.4%、7.95 倍速**、1 回あたり 18.8 ms）。
+   - `undo_push_8x` は 52.37 → 45.65 ms（**−12.8%**）。
+   - `editmode_undo_4x` は 605.9 → 170.7 ms（**−71.8%**）、`redo_4x` は 604.9 → 165.5 ms（**−72.6%**）。
+   - 移動、追加、削除、改名、マテリアル、モディファイアの追加・幅変更、コレクション、EditMode、Armature Pose、カスタムプロパティのドライバー、Camera DOF の `focus_subtarget` を含む全 16 エッジケースに合格した。
+5. `7ead77bd`。ネイティブ C++ の CPython 拡張 `_bl_io_accel` に `FBXElem` 拡張型、バイナリ直列化、エッジの重複排除、`fbx_unique_rows`、`gltf_fix_json` を実装し、FBX テンプレートを最適化する。
+   - `world_walkthrough/large`（7,814 オブジェクト）の `fbx_export` は 2190.85 → 1224.71 ms（**−44.1%、1.79 倍速**、同一セッションでタイムスタンプを固定した FBX 7400／7500 の差分は 0 バイト）。
+   - `glb_export` は 1484.59 → 972.08 ms（**−34.5%、1.53 倍速**、SHA-256 が完全一致）。
+6. `ffc11b0a`。ビューポートのメッシュ抽出で `MeshExtractLooseGeom` のキャッシュを修正し、複数 UV レイヤーのループ順を反転し、`BM_edge_in_face` を除去する。抽出を並列化し、非アトミックな IBO 書き込みの競合を修正する。Decimate では対称余因子を使い、初期コスト計算を並列化して外周エッジを再利用する。法線・タンジェントの計算と Subdiv の face-dot のパック処理も最適化する。
+   - `decimate_64k_to_20pct` は 928.73 → 779.24 ms（**−16.1%**、ビット単位で一致）。
+   - `tangents_uv_64k` は 19.01 → 17.57 ms（**−7.6%**、ビット単位で一致）。
+   - `subsurf_16k_lvl2_noattr` は 30.23 → 28.97 ms（**−4.2%**、ビット単位で一致）。
