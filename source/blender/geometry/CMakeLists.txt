@@ -58,6 +58,7 @@ set(SRC
   intern/transform.cc
   intern/trim_curves.cc
   intern/uv_pack.cc
+  intern/uv_pack_internal.hh
   intern/uv_parametrizer.cc
   intern/volume_grid_resample.cc
 
@@ -158,6 +159,17 @@ endif()
 
 if(WITH_MANIFOLD)
   add_definitions(-DWITH_MANIFOLD)
+endif()
+
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+  set(AVX2_SRC intern/uv_pack_avx2.cc)
+  if(MSVC)
+    set_source_files_properties(${AVX2_SRC} PROPERTIES COMPILE_FLAGS "/arch:AVX2 /fp:precise")
+  else()
+    set_source_files_properties(${AVX2_SRC} PROPERTIES COMPILE_FLAGS "-mavx2 -mfma -ffp-contract=off")
+  endif()
+  list(APPEND SRC ${AVX2_SRC})
+  add_definitions(-DWITH_BLI_AVX2)
 endif()
 
 blender_add_lib(bf_geometry "${SRC}" "${INC}" "${INC_SYS}" "${LIB}")

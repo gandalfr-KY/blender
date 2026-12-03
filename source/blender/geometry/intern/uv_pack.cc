@@ -9,6 +9,7 @@
 #include "GEO_uv_pack.hh"
 
 #include <array>
+#include <bit>
 #include <cmath>
 #include <limits>
 
@@ -29,6 +30,12 @@
 #include "BLI_vector.hh"
 
 #include "MEM_guardedalloc.h"
+
+#include "uv_pack_internal.hh"
+
+#ifdef WITH_BLI_AVX2
+#  include "BLI_system.h"
+#endif
 
 namespace blender::geometry {
 
@@ -1174,12 +1181,17 @@ class Occupancy {
  private:
   mutable Array<float> bitmap_;
 
-  /* Keep both levels in scanline order so skipping blocks cannot reorder hits. */
   static constexpr int block_width = 8;
+  static_assert(bitmap_radix % block_width == 0);
   static constexpr int group_width = 64;
+  static constexpr int words_per_row = (bitmap_radix + group_width - 1) / group_width;
+  /* One bit per pixel whose stored distance is below the clear value. */
+  mutable Array<uint64_t> active_mask_;
+
+  /* Keep both levels in scanline order so skipping blocks cannot reorder hits. */
   struct RowMinima {
     float row;
-    float groups[(bitmap_radix + group_width - 1) / group_width];
+    float groups[words_per_row];
     float blocks[(bitmap_radix + block_width - 1) / block_width];
   };
   mutable Array<RowMinima> row_minima_;
@@ -1192,7 +1204,7 @@ class Occupancy {
                        float margin,
                        bool write) const;
 
-  struct TriangleDistance;
+  using TriangleDistance = uv_pack::TriangleDistance;
 
   float trace_triangle_blocked(const TriangleDistance &triangle,
                                int ix0,
@@ -1211,6 +1223,7 @@ class Occupancy {
 
 Occupancy::Occupancy(const float initial_scale)
     : bitmap_(bitmap_radix * bitmap_radix, false),
+      active_mask_(bitmap_radix * words_per_row),
       row_minima_(bitmap_radix)
 {
   increase_scale();
@@ -1230,6 +1243,7 @@ void Occupancy::clear()
   for (int i = 0; i < bitmap_radix * bitmap_radix; i++) {
     bitmap_[i] = terminal;
   }
+  active_mask_.fill(0);
   for (RowMinima &minima : row_minima_) {
     minima.row = terminal;
     std::fill_n(minima.groups, std::size(minima.groups), terminal);
@@ -1242,76 +1256,10 @@ void Occupancy::clear()
   triangle_hint_ = 0;
 }
 
-struct Occupancy::TriangleDistance {
-  struct Edge {
-    float2 start;
-    float2 direction;
-    float length_squared;
-
-    Edge(const float2 start, const float2 end)
-        : start(start), direction(end - start), length_squared(math::length_squared(direction))
-    {
-    }
-
-    float distance_squared(const float2 probe) const
-    {
-      return dist_signed_squared_to_edge(probe - start, direction, length_squared);
-    }
-
-    float nearest_x(const float xmin, const float xmax) const
-    {
-      return std::clamp(start.x, xmin, xmax);
-    }
-
-    float lower_bound_squared(const float y, const float xmin, const float xmax) const
-    {
-      /* Signed edge distance is monotonic in X on each row. A degenerate edge uses
-       * distance to its start vertex instead. */
-      const float x = length_squared < 1e-40f ? nearest_x(xmin, xmax) :
-                                                (direction.y < 0.0f ? xmin : xmax);
-      return distance_squared(float2(x, y));
-    }
-  };
-
-  Edge edge01, edge12, edge20;
-
-  float finish_distance(const float edge_distance,
-                        const float2 probe0,
-                        const float2 probe1,
-                        const float2 probe2) const
-  {
-    if (edge_distance < 0.0f) {
-      return -sqrtf(-edge_distance);
-    }
-    BLI_assert(edge_distance >= 0.0f);
-    float result = std::min(edge_distance, math::length_squared(probe0 - edge01.start));
-    result = std::min(result, math::length_squared(probe1 - edge12.start));
-    result = std::min(result, math::length_squared(probe2 - edge20.start));
-    BLI_assert(result >= 0.0f);
-    return sqrtf(result);
-  }
-
-  float distance(const float2 probe) const
-  {
-    return finish_distance(std::max({edge01.distance_squared(probe),
-                                     edge12.distance_squared(probe),
-                                     edge20.distance_squared(probe)}),
-                           probe,
-                           probe,
-                           probe);
-  }
-
-  float lower_bound(const float y, const float xmin, const float xmax) const
-  {
-    /* Bound each edge and vertex term independently over the row segment. */
-    return finish_distance(std::max({edge01.lower_bound_squared(y, xmin, xmax),
-                                     edge12.lower_bound_squared(y, xmin, xmax),
-                                     edge20.lower_bound_squared(y, xmin, xmax)}),
-                           float2(edge01.nearest_x(xmin, xmax), y),
-                           float2(edge12.nearest_x(xmin, xmax), y),
-                           float2(edge20.nearest_x(xmin, xmax), y));
-  }
-};
+float uv_pack::TriangleDistance::Edge::distance_squared(const float2 probe) const
+{
+  return dist_signed_squared_to_edge(probe - start, direction, length_squared);
+}
 
 float Occupancy::trace_triangle_blocked(const TriangleDistance &triangle,
                                         const int ix0,
@@ -1321,21 +1269,51 @@ float Occupancy::trace_triangle_blocked(const TriangleDistance &triangle,
                                         const float epsilon,
                                         const bool write) const
 {
+#ifdef WITH_BLI_AVX2
+  static const bool use_avx2 = BLI_cpu_support_avx2();
+#endif
+  const auto trace_block = [&](const int x, const int y, const float *hotspots, float *values) {
+#ifdef WITH_BLI_AVX2
+    if (use_avx2) {
+      return uv_pack::trace_triangle_lanes_avx2(triangle, x, y, epsilon, hotspots, values);
+    }
+#endif
+    using simd::SimdFloat4;
+    const unsigned int low = uv_pack::trace_triangle_lanes<SimdFloat4>(
+        triangle, x, y, epsilon, hotspots, values);
+    const unsigned int high = uv_pack::trace_triangle_lanes<SimdFloat4>(
+        triangle, x + 4, y, epsilon, hotspots ? hotspots + 4 : nullptr, values + 4);
+    return low | (high << 4);
+  };
+
   for (int y = iy1 - 1; y >= iy0; y--) {
     float *row = &bitmap_[y * bitmap_radix];
     RowMinima &minima = row_minima_[y];
+    uint64_t *active = &active_mask_[y * words_per_row];
     if (write) {
       for (int x = ix1 - 1; x >= ix0;) {
         const int block = x / block_width;
         const int first = std::max(ix0, block * block_width);
         float block_min = minima.blocks[block];
+        const int block_start = block * block_width;
+        float distances[block_width];
+        const bool multiple = x > first;
+        if (multiple) {
+          trace_block(block_start, y, nullptr, distances);
+        }
+        const int group = block_start / group_width;
+        uint64_t written = 0;
         for (; x >= first; x--) {
-          const float distance = triangle.distance(float2(x, y));
+          const float distance = multiple ? distances[x - block_start] :
+                                            triangle.distance(float2(x, y));
           row[x] = min_ff(distance, row[x]);
           block_min = min_ff(row[x], block_min);
+          if (row[x] < terminal) {
+            written |= uint64_t(1) << (x % group_width);
+          }
         }
+        active[group] |= written;
         minima.blocks[block] = block_min;
-        const int group = block * block_width / group_width;
         minima.groups[group] = min_ff(block_min, minima.groups[group]);
         minima.row = min_ff(block_min, minima.row);
       }
@@ -1348,7 +1326,12 @@ float Occupancy::trace_triangle_blocked(const TriangleDistance &triangle,
     for (int x = ix1 - 1; x >= ix0;) {
       const int group = x / group_width;
       const int group_first = std::max(ix0, group * group_width);
-      if (minima.groups[group] > epsilon) {
+      /* At large margins the clear value itself can participate in a hit. */
+      uint64_t candidates = epsilon < terminal ? active[group] : ~uint64_t(0);
+      const int high = x % group_width;
+      const int low = group_first % group_width;
+      candidates &= (~uint64_t(0) >> (group_width - 1 - high)) & (~uint64_t(0) << low);
+      if (candidates == 0 || minima.groups[group] > epsilon) {
         x = group_first - 1;
         continue;
       }
@@ -1360,28 +1343,43 @@ float Occupancy::trace_triangle_blocked(const TriangleDistance &triangle,
         x = group_first - 1;
         continue;
       }
-      while (x >= group_first) {
-        const int block = x / block_width;
-        const int block_first = std::max(group_first, block * block_width);
-        if (minima.blocks[block] > epsilon) {
-          x = block_first - 1;
+      while (candidates != 0) {
+        const int rightmost = group_width - 1 - std::countl_zero(candidates);
+        const int block_start = (rightmost / block_width) * block_width;
+        unsigned int lanes = unsigned(candidates >> block_start) & 0xffu;
+        candidates &= ~(uint64_t(0xff) << block_start);
+        const int first = group * group_width + block_start;
+        if (minima.blocks[first / block_width] > epsilon) {
           continue;
         }
-        for (; x >= block_first; x--) {
-          const float hotspot = row[x];
-          if (hotspot > epsilon) {
+
+        float extent;
+        int pixel;
+        if (std::has_single_bit(lanes)) {
+          pixel = first + std::countr_zero(lanes);
+          if (row[pixel] > epsilon) {
             continue;
           }
-          const float2 probe(x, y);
-          const float distance = triangle.distance(probe);
-          const float extent = epsilon - distance - hotspot;
-          if (extent > 0.0f) {
-            witness_ = probe;
-            witness_distance_ = hotspot;
-            return extent;
+          extent = epsilon - triangle.distance(float2(pixel, y)) - row[pixel];
+          if (!(extent > 0.0f)) {
+            continue;
           }
         }
+        else {
+          float extents[block_width];
+          lanes &= trace_block(first, y, row + first, extents);
+          if (lanes == 0) {
+            continue;
+          }
+          const int lane = std::bit_width(lanes) - 1;
+          pixel = first + lane;
+          extent = extents[lane];
+        }
+        witness_ = float2(pixel, y);
+        witness_distance_ = row[pixel];
+        return extent;
       }
+      x = group_first - 1;
     }
   }
   return -1.0f;
