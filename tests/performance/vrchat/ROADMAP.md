@@ -85,9 +85,38 @@
 
 ### Phase 4 — ワールド仕上げの I/O・UV・ベイクと横断基盤
 
-**進捗ステータス**　未着手。最大 3 バッチ。
+**進捗ステータス**　Batch 2 完了。最大 3 バッチ。
 
 - [ ] UV パックに空間索引を使い、`UVAABBIsland` を連続配置する。UV 展開の並列化を検討する。
 - [ ] ベイクのバッファとマージン処理を最適化する。
 - [ ] `.blend`、FBX、glTF の入出力におけるコピーを減らす。
 - [ ] アロケータ、抽象化した SIMD、LTO／PGO の効果を検証する。
+
+#### Batch 1 の実測結果
+
+- `BLENDER_VRCHAT_OPT_UV_PACK_OCCUPANCY_PYRAMID`。`world_walkthrough/large` の `pack_merge_false` は −5.2%〜−5.8%（`validation_exact=True`）。
+- `BLENDER_VRCHAT_OPT_UV_LSCM_CHOLESKY` と `BLENDER_VRCHAT_OPT_UV_CHART_PARALLEL`。24 チャートの Conformal は各 −47.5%・−32.4%、併用で 113.6 → 48.1 ms（−57.7%）。ABF++ は各 −23.2%・−39.7%、併用で 221.7 → 106.6 ms（−51.9%）。`world_walkthrough/large` では `unwrap_conformal` が −7.2%、`unwrap_angle_based` が −20.2%。
+- `BLENDER_VRCHAT_OPT_BAKE_MARGIN_FRONTIER`。2048×2048、margin=32、EXTEND のライトマップベイクは、24 チャートで 1,625 → 602 ms（−63.0%）、単一スレッドで 2,706 → 1,572 ms（−41.9%）。float32 ピクセルは 100% ビット一致。
+
+#### Batch 2 の実測結果
+
+- **採用** — `BLENDER_VRCHAT_OPT_MIKKTSPACE_EDGE_PAIRING`（`intern/mikktspace/mikktspace.hh`）。130K 三角形の `calc_tangents` は 26.4 → 19.7–20.5 ms（−22.3%〜−25.4%）。接線はビット単位で一致した。
+- **不採用（改善率 5% 未満）** — `BLENDER_VRCHAT_OPT_GLTF_MATERIAL_BUCKETS`。64 マテリアルの負荷テストで −4.0%、`world_walkthrough` で −0.6%。
+- **不採用（改善率 5% 未満）** — `BLENDER_VRCHAT_OPT_FBX_MESH_RANGES`。処理時間は +0.8%〜+8.2%。
+- **不採用（改善率 5% 未満）** — `BLENDER_VRCHAT_OPT_BLEND_ZSTD_REUSE`。`large` のウォーム実行の中央値は 28.6 → 29.1 ms。
+
+## Adopted Flag Summary Table
+
+Phase 1〜4 で採用した 9 フラグはすべてデフォルトで無効。各環境変数に `=1` を指定すると有効になる。
+
+| Phase | フラグ | 主な実測結果 | コミット件名 |
+| --- | --- | --- | --- |
+| 1 | `BLENDER_VRCHAT_OPT_OFFSCREEN_POOL` | Vulkan `medium` EEVEE の描画時間 −61.3%、ピーク VRAM −36.2% | GPU/EEVEE: Add dynamic memory budget and BLENDER_VRCHAT_OPT_OFFSCREEN_POOL |
+| 1 | `BLENDER_VRCHAT_OPT_PIPELINE_DEPSGRAPH_REUSE` | OpenGL `large` Workbench の `camera_render` −14.6%、Vulkan `medium` EEVEE のピーク VRAM −15.3% | Render: Add BLENDER_VRCHAT_OPT_PIPELINE_DEPSGRAPH_REUSE for consecutive renders |
+| 3 | `BLENDER_VRCHAT_OPT_RNA_NAME_INDEX` | `rna_lookup_256` −96.6% | RNA/BKE: Add BLENDER_VRCHAT_OPT_RNA_NAME_INDEX for O(1) ID and Collection name lookup |
+| 3 | `BLENDER_VRCHAT_OPT_DEG_SPARSE` | 連続 100 回のトランスフォーム更新 −97.4% | Depsgraph: Add BLENDER_VRCHAT_OPT_DEG_SPARSE for sparse incremental graph updates |
+| 4 | `BLENDER_VRCHAT_OPT_UV_PACK_OCCUPANCY_PYRAMID` | `world_walkthrough/large` の `pack_merge_false` −5.2%〜−5.8% | UV: Add BLENDER_VRCHAT_OPT_UV_PACK_OCCUPANCY_PYRAMID for faster UV packing |
+| 4 | `BLENDER_VRCHAT_OPT_UV_LSCM_CHOLESKY` | 24 チャートの Conformal −47.5%、ABF++ −23.2% | UV: Add BLENDER_VRCHAT_OPT_UV_LSCM_CHOLESKY and BLENDER_VRCHAT_OPT_UV_CHART_PARALLEL |
+| 4 | `BLENDER_VRCHAT_OPT_UV_CHART_PARALLEL` | 24 チャートの Conformal −32.4%、ABF++ −39.7% | UV: Add BLENDER_VRCHAT_OPT_UV_LSCM_CHOLESKY and BLENDER_VRCHAT_OPT_UV_CHART_PARALLEL |
+| 4 | `BLENDER_VRCHAT_OPT_BAKE_MARGIN_FRONTIER` | 2048×2048、margin=32、EXTEND のライトマップベイク −63.0% | ImBuf/Bake: Add BLENDER_VRCHAT_OPT_BAKE_MARGIN_FRONTIER for O(P+F) extend margin |
+| 4 | `BLENDER_VRCHAT_OPT_MIKKTSPACE_EDGE_PAIRING` | 130K 三角形の `calc_tangents` −22.3%〜−25.4% | 未コミット |

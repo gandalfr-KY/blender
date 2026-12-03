@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cstdlib>
 #include <unordered_map>
 
 #ifdef WITH_TBB
@@ -22,6 +23,15 @@
 namespace mikk {
 
 static constexpr uint UNSET_ENTRY = 0xffffffffu;
+
+inline bool use_welded_edge_pairing()
+{
+  static const bool enabled = [] {
+    const char *value = std::getenv("BLENDER_VRCHAT_OPT_MIKKTSPACE_EDGE_PAIRING");
+    return value && value[0] == '1' && value[1] == '\0';
+  }();
+  return enabled;
+}
 
 template<typename Mesh> class Mikktspace {
   struct Triangle {
@@ -651,6 +661,116 @@ template<typename Mesh> class Mikktspace {
     }
   };
 
+  struct WeldedEdge {
+    uint64_t key;
+    uint data;
+    bool reversed;
+  };
+
+  void pairWeldedEdges(const WeldedEdge &a, const WeldedEdge &b)
+  {
+    uint tA, iA, tB, iB;
+    unpack_index(tA, iA, a.data);
+    unpack_index(tB, iB, b.data);
+    triangles[tA].neighbor[iA] = tB;
+    triangles[tB].neighbor[iB] = tA;
+  }
+
+  void pairWeldedEdgeRuns(std::vector<WeldedEdge> &edges)
+  {
+    if (edges.empty()) {
+      return;
+    }
+    std::vector<WeldedEdge> scratch(edges.size());
+    radixsort(edges, scratch, [](const WeldedEdge &edge) { return edge.key; });
+
+    for (size_t first = 0; first < edges.size();) {
+      const uint64_t key = edges[first].key;
+      size_t end = first + 1;
+      while (end < edges.size() && edges[end].key == key) {
+        end++;
+      }
+
+      if (uint(key >> 32) == uint(key)) {
+        /* Both directions are identical for an edge with coincident endpoints. */
+        for (size_t i = first; i + 1 < end; i += 2) {
+          pairWeldedEdges(edges[i], edges[i + 1]);
+        }
+      }
+      else {
+        /* The stable order matches the original greedy pairing: the nth forward edge pairs
+         * with the nth reverse edge, even when more than two triangles share the edge. */
+        size_t reverse = first;
+        for (size_t forward = first; forward < end; forward++) {
+          if (edges[forward].reversed) {
+            continue;
+          }
+          while (reverse < end && !edges[reverse].reversed) {
+            reverse++;
+          }
+          if (reverse == end) {
+            break;
+          }
+          pairWeldedEdges(edges[forward], edges[reverse++]);
+        }
+      }
+      first = end;
+    }
+  }
+
+  void buildWeldedEdgeNeighbors(const uint nrShards, const uint hashShift)
+  {
+    const uint nrChunks = isParallel ? uint(nrThreads) : 1;
+    auto forEachEdge = [&](const uint chunk, const auto &visit) {
+      const uint start = uint(uint64_t(nrTriangles) * chunk / nrChunks);
+      const uint end = uint(uint64_t(nrTriangles) * (chunk + 1) / nrChunks);
+      for (uint t = start; t < end; t++) {
+        const Triangle &triangle = triangles[t];
+        for (uint i = 0; i < 3; i++) {
+          const uint from = triangle.vertices[i], to = triangle.vertices[(i + 1) % 3];
+          const uint low = std::min(from, to), high = std::max(from, to);
+          const uint shard = isParallel ? hash_uint3(high, low, 0) >> hashShift : 0;
+          visit(shard, WeldedEdge{(uint64_t(high) << 32) | low, pack_index(t, i), from > to});
+        }
+      }
+    };
+
+    if (!isParallel) {
+      std::vector<WeldedEdge> edges;
+      edges.reserve(size_t(nrTriangles) * 3);
+      forEachEdge(0, [&](uint, const WeldedEdge &edge) { edges.push_back(edge); });
+      pairWeldedEdgeRuns(edges);
+      return;
+    }
+
+    std::vector<std::vector<WeldedEdge>> shards(nrShards);
+    std::vector<size_t> offsets(size_t(nrChunks) * nrShards, 0);
+    runParallel(0u, nrChunks, [&](const uint chunk) {
+      size_t *counts = offsets.data() + size_t(chunk) * nrShards;
+      forEachEdge(chunk, [&](const uint shard, const WeldedEdge &) { counts[shard]++; });
+    });
+
+    /* Prefix-sum each shard in triangle order. Each chunk then fills exclusive output ranges,
+     * preserving the insertion order the legacy stable sort used for tie-breaking. */
+    runParallel(0u, nrShards, [&](const uint shard) {
+      size_t size = 0;
+      for (uint chunk = 0; chunk < nrChunks; chunk++) {
+        size_t &offset = offsets[size_t(chunk) * nrShards + shard];
+        const size_t count = offset;
+        offset = size;
+        size += count;
+      }
+      shards[shard].resize(size);
+    });
+    runParallel(0u, nrChunks, [&](const uint chunk) {
+      size_t *cursor = offsets.data() + size_t(chunk) * nrShards;
+      forEachEdge(chunk, [&](const uint shard, const WeldedEdge &edge) {
+        shards[shard][cursor[shard]++] = edge;
+      });
+    });
+    runParallel(0u, nrShards, [&](const uint shard) { pairWeldedEdgeRuns(shards[shard]); });
+  }
+
   void buildNeighbors()
   {
     /* In order to parallelize the processing, we divide the vertices into shards.
@@ -659,12 +779,16 @@ template<typename Mesh> class Mikktspace {
      * key go into the same shard.
      * This is done by hashing the key to get the shard index of each vertex.
      */
-    // TODO: Two-step filling that first counts and then fills? Could be parallel then.
     uint targetNrShards = isParallel ? uint(4 * nrThreads) : 1;
     uint nrShards = 1, hashShift = 32;
     while (nrShards < targetNrShards) {
       nrShards *= 2;
       hashShift -= 1;
+    }
+
+    if (use_welded_edge_pairing()) {
+      buildWeldedEdgeNeighbors(nrShards, hashShift);
+      return;
     }
 
     /* Reserve 25% extra to account for variation due to hashing. */
