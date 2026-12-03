@@ -459,9 +459,11 @@ void BKE_light_linking_add_receiver_to_collection_before(
   const ID_Type id_type = GS(receiver->name);
   if (id_type == ID_OB) {
     order_object_receiver_before(collection, reinterpret_cast<Object *>(receiver), before);
+    BKE_collection_object_lookup_tag_dirty();
   }
   else if (id_type == ID_GR) {
     order_collection_receiver_before(collection, reinterpret_cast<Collection *>(receiver), before);
+    BKE_collection_object_lookup_tag_dirty();
   }
 }
 
@@ -483,9 +485,11 @@ void BKE_light_linking_add_receiver_to_collection_after(
   const ID_Type id_type = GS(receiver->name);
   if (id_type == ID_OB) {
     order_object_receiver_after(collection, reinterpret_cast<Object *>(receiver), after);
+    BKE_collection_object_lookup_tag_dirty();
   }
   else if (id_type == ID_GR) {
     order_collection_receiver_after(collection, reinterpret_cast<Collection *>(receiver), after);
+    BKE_collection_object_lookup_tag_dirty();
   }
 }
 

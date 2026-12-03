@@ -30,6 +30,7 @@ struct IDOverrideLibrary;
 struct IDOverrideLibraryProperty;
 struct IDOverrideLibraryPropertyOperation;
 struct IDProperty;
+struct Library;
 struct Main;
 struct ReportList;
 struct Scene;
@@ -638,6 +639,14 @@ bool RNA_property_collection_lookup_string(PointerRNA *ptr,
                                            PropertyRNA *prop,
                                            const char *key,
                                            PointerRNA *r_ptr);
+/** Return whether the optional ID name index handled the lookup (including a miss). */
+bool RNA_property_collection_lookup_id_name(PointerRNA *ptr,
+                                            PropertyRNA *prop,
+                                            const char *key,
+                                            bool use_library,
+                                            const Library *library,
+                                            PointerRNA *r_ptr,
+                                            int *r_index);
 bool RNA_property_collection_lookup_string_index(
     PointerRNA *ptr, PropertyRNA *prop, const char *key, PointerRNA *r_ptr, int *r_index);
 

@@ -5223,6 +5223,60 @@ bool RNA_property_collection_lookup_int(PointerRNA *ptr,
   return iter.valid;
 }
 
+bool RNA_property_collection_lookup_id_name(PointerRNA *ptr,
+                                            PropertyRNA *prop,
+                                            const char *key,
+                                            const bool use_library,
+                                            const Library *library,
+                                            PointerRNA *r_ptr,
+                                            int *r_index)
+{
+  if (!BKE_main_id_lookup_enabled() || !key) {
+    return false;
+  }
+
+  ID *id = nullptr;
+  if (ptr->type == RNA_BlendData) {
+    CollectionPropertyRNA *cprop = reinterpret_cast<CollectionPropertyRNA *>(
+        rna_ensure_property(prop));
+    if (!cprop->item_type || cprop->item_type == RNA_ID ||
+        !RNA_struct_is_a(cprop->item_type, RNA_ID))
+    {
+      /* all_ids spans several lists and does not have a single list order to cache. */
+      return false;
+    }
+
+    CollectionPropertyIterator iter;
+    RNA_property_collection_begin(ptr, prop, &iter);
+    *r_index = -1;
+    if (iter.valid) {
+      Main &bmain = *static_cast<Main *>(ptr->data);
+      const ID &first = *static_cast<ID *>(iter.ptr.data);
+      id = BKE_main_id_lookup(bmain, GS(first.name), key, use_library, library, *r_index);
+    }
+    RNA_property_collection_end(&iter);
+  }
+  else if (ptr->type == RNA_Collection && !use_library &&
+           (STREQ(prop->identifier, "objects") || STREQ(prop->identifier, "all_objects")))
+  {
+    Collection &collection = *static_cast<Collection *>(ptr->data);
+    if ((collection.id.tag & ID_TAG_COPIED_ON_EVAL) ||
+        ((collection.id.tag & ID_TAG_NO_MAIN) && !(collection.flag & COLLECTION_IS_MASTER)))
+    {
+      return false;
+    }
+    Object *object = BKE_collection_object_lookup_name(
+        collection, key, STREQ(prop->identifier, "all_objects"), *r_index);
+    id = object ? id_cast<ID *>(object) : nullptr;
+  }
+  else {
+    return false;
+  }
+
+  *r_ptr = id ? RNA_id_pointer_create(id) : PointerRNA_NULL;
+  return true;
+}
+
 bool RNA_property_collection_lookup_string_index(
     PointerRNA *ptr, PropertyRNA *prop, const char *key, PointerRNA *r_ptr, int *r_index)
 {
@@ -5237,6 +5291,9 @@ bool RNA_property_collection_lookup_string_index(
     return false;
   }
 
+  if (RNA_property_collection_lookup_id_name(ptr, prop, key, false, nullptr, r_ptr, r_index)) {
+    return r_ptr->data != nullptr;
+  }
   if (cprop->lookupstring) {
     /* we have a callback defined, use it */
     return cprop->lookupstring(ptr, key, r_ptr);

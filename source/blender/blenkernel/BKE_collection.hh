@@ -61,6 +61,15 @@ struct CollectionParent {
   struct Collection *collection;
 };
 
+struct CollectionObjectNameIndex;
+
+/** Ordered lookup for the RNA direct and recursive object collections. */
+Object *BKE_collection_object_lookup_name(Collection &collection,
+                                          const char *name,
+                                          bool recursive,
+                                          int &r_index);
+void BKE_collection_object_lookup_tag_dirty();
+
 namespace bke {
 
 struct CollectionRuntime {
@@ -79,6 +88,8 @@ struct CollectionRuntime {
 
   /** An optional map for faster lookups on #Collection.gobject */
   CollectionObjectMap *gobject_hash = nullptr;
+
+  CollectionObjectNameIndex *object_name_index = nullptr;
 
   uint8_t tag = 0;
 };

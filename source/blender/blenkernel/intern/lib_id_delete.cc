@@ -180,6 +180,9 @@ static int id_free(Main *bmain, void *idv, int flag, const bool use_flag_from_id
     if ((flag & LIB_ID_FREE_NO_NAMEMAP_REMOVE) == 0) {
       BKE_main_namemap_remove_id(*bmain, *id);
     }
+    else {
+      BKE_main_id_lookup_tag_dirty(type);
+    }
   }
 
   BKE_libblock_free_data(id, (flag & LIB_ID_FREE_NO_USER_REFCOUNT) == 0);

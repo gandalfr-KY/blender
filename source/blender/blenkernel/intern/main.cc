@@ -10,6 +10,7 @@
 
 #include <cstring>
 #include <iostream>
+#include <mutex>
 
 #include "CLG_log.h"
 
@@ -63,6 +64,94 @@ Main::Main()
   this->is_action_slot_to_id_map_dirty = true;
 }
 
+namespace {
+
+struct IndexedID {
+  ID *id;
+  int index;
+};
+
+struct IDListNameIndex {
+  Map<std::string, Vector<IndexedID, 1>> by_name;
+  uint64_t revision = 0;
+};
+
+std::mutex id_lookup_mutex;
+std::array<std::atomic<uint64_t>, INDEX_ID_MAX> id_lookup_revisions{};
+
+}  // namespace
+
+struct MainIDLookupIndex {
+  Map<short, IDListNameIndex> lists;
+};
+
+bool BKE_main_id_lookup_enabled()
+{
+  static const bool enabled = [] {
+    const char *value = BLI_getenv("BLENDER_VRCHAT_OPT_RNA_NAME_INDEX");
+    return value && STREQ(value, "1");
+  }();
+  return enabled;
+}
+
+void BKE_main_id_lookup_tag_dirty(const short id_type)
+{
+  if (BKE_main_id_lookup_enabled()) {
+    ++id_lookup_revisions[BKE_idtype_idcode_to_index(id_type)];
+  }
+}
+
+uint64_t BKE_main_id_lookup_revision(const short id_type)
+{
+  /* Reserve revision zero for indexes that have yet to be built. */
+  return id_lookup_revisions[BKE_idtype_idcode_to_index(id_type)].load() + 1;
+}
+
+void BKE_main_id_lookup_clear(Main &bmain)
+{
+  if (BKE_main_id_lookup_enabled()) {
+    std::lock_guard lock(id_lookup_mutex);
+    MEM_SAFE_DELETE(bmain.id_lookup_index);
+    /* Collection object name indexes also depend on names read in bulk (e.g. undo). */
+    BKE_main_id_lookup_tag_dirty(ID_OB);
+  }
+}
+
+ID *BKE_main_id_lookup(Main &bmain,
+                       const short id_type,
+                       const char *name,
+                       const bool use_library,
+                       const Library *library,
+                       int &r_index)
+{
+  std::lock_guard lock(id_lookup_mutex);
+  if (bmain.id_lookup_index == nullptr) {
+    bmain.id_lookup_index = MEM_new<MainIDLookupIndex>(__func__);
+  }
+  IDListNameIndex &index = bmain.id_lookup_index->lists.lookup_or_add_default(id_type);
+  const uint64_t revision = BKE_main_id_lookup_revision(id_type);
+  if (index.revision != revision) {
+    index.by_name.clear();
+    int position = 0;
+    for (ID &id : *which_libbase(&bmain, id_type)) {
+      index.by_name.lookup_or_add_default(id.name + 2).append({&id, position++});
+    }
+    index.revision = revision;
+  }
+
+  if (const Vector<IndexedID, 1> *matches = index.by_name.lookup_ptr_as(StringRef(name))) {
+    for (const IndexedID &match : *matches) {
+      /* Consult the current library, including library changes made by remapping. */
+      if (!use_library || match.id->lib == library) {
+        r_index = match.index;
+        return match.id;
+      }
+    }
+  }
+  r_index = -1;
+  return nullptr;
+}
+
 Main::~Main()
 {
   /* In case this is called on a 'split-by-libraries' list of mains.
@@ -107,6 +196,7 @@ void BKE_main_clear(Main &bmain)
 {
   /* Also call when reading a file, erase all, etc */
   RE_InvalidatePipelineDepsgraphs(&bmain);
+  BKE_main_id_lookup_clear(bmain);
 
   /* Since we are removing whole main, no need to bother 'properly' (and slowly) removing each ID
    * from it. */

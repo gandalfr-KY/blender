@@ -1416,9 +1416,13 @@ BlendFileData *BKE_blendfile_read_from_memfile(Main *bmain,
 {
   /* Memfile loading may reuse or replace IDs in the old Main before setup_app_data. */
   RE_InvalidatePipelineDepsgraphs(bmain);
+  BKE_main_id_lookup_clear(*bmain);
   BlendFileData *bfd = BLO_read_from_memfile(
       bmain, BKE_main_blendfile_path(bmain), memfile, params, reports);
-  if (bfd && bfd->main->is_read_invalid) {
+  if (bfd && bfd->main) {
+    BKE_main_id_lookup_clear(*bfd->main);
+  }
+  if (bfd && (!bfd->main || bfd->main->is_read_invalid)) {
     BLO_blendfiledata_free(bfd);
     bfd = nullptr;
   }

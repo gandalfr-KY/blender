@@ -47,6 +47,7 @@
 #include "BKE_armature.hh"
 #include "BKE_asset.hh"
 #include "BKE_bpath.hh"
+#include "BKE_collection.hh"
 #include "BKE_context.hh"
 #include "BKE_global.hh"
 #include "BKE_idprop.hh"
@@ -936,6 +937,13 @@ static void id_swap(Main *bmain,
   BLI_assert(id_type != nullptr);
   const size_t id_struct_size = id_type->struct_size;
 
+  if (do_full_id) {
+    BKE_main_id_lookup_tag_dirty(id_type->id_code);
+  }
+  if (ELEM(id_type->id_code, ID_GR, ID_SCE)) {
+    BKE_collection_object_lookup_tag_dirty();
+  }
+
   const ID id_a_back = *id_a;
   const ID id_b_back = *id_b;
 
@@ -1804,6 +1812,7 @@ ID *BKE_libblock_find_name_and_library_filepath(Main *bmain,
 
 void id_sort_by_name(ListBaseT<ID> *lb, ID *id, ID *id_sorting_hint)
 {
+  BKE_main_id_lookup_tag_dirty(GS(id->name));
 #define ID_SORT_STEP_SIZE 512
 
   ID *idtest;

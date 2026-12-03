@@ -41,6 +41,7 @@ struct BLI_mempool;
 struct BlendThumbnail;
 struct ID;
 struct IDNameLib_Map;
+struct MainIDLookupIndex;
 struct ImBuf;
 struct Library;
 struct ReportList;
@@ -419,6 +420,7 @@ struct Main : NonCopyable, NonMovable {
 
   /** IDMap of IDs. Currently used when reading (expanding) libraries. */
   IDNameLib_Map *id_map = nullptr;
+  MainIDLookupIndex *id_lookup_index = nullptr;
 
   /** Used for efficient calculations of unique names. */
   UniqueName_Map *name_map = nullptr;
@@ -757,6 +759,18 @@ const char *BKE_main_blendfile_path_from_library(const Library &library);
  * \return A pointer to the \a ListBaseT of given \a bmain for requested \a type ID type.
  */
 ListBaseT<ID> *which_libbase(Main *bmain, short type);
+
+/** Lazy ordered name lookup for a Main ID list. */
+bool BKE_main_id_lookup_enabled();
+void BKE_main_id_lookup_tag_dirty(short id_type);
+uint64_t BKE_main_id_lookup_revision(short id_type);
+void BKE_main_id_lookup_clear(Main &bmain);
+ID *BKE_main_id_lookup(Main &bmain,
+                       short id_type,
+                       const char *name,
+                       bool use_library,
+                       const Library *library,
+                       int &r_index);
 
 /** Subtracting 1, because #INDEX_ID_NULL is ignored here. */
 using MainListsArray = std::array<ListBaseT<ID> *, INDEX_ID_MAX - 1>;

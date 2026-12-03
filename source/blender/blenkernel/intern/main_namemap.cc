@@ -358,6 +358,7 @@ void BKE_main_namemap_destroy(UniqueName_Map **r_name_map)
 void BKE_main_namemap_clear(Main &bmain)
 {
   auto bmain_namemap_clear = [](Main *bmain_iter) -> void {
+    BKE_main_id_lookup_clear(*bmain_iter);
     BKE_main_namemap_destroy(&bmain_iter->name_map);
     BKE_main_namemap_destroy(&bmain_iter->name_map_global);
     for (Library *lib_iter = static_cast<Library *>(bmain_iter->libraries.first);
@@ -612,6 +613,7 @@ bool BKE_main_global_namemap_get_unique_name(Main &bmain, ID &id, char *r_name)
 
 void BKE_main_namemap_remove_id(Main &bmain, ID &id)
 {
+  BKE_main_id_lookup_tag_dirty(GS(id.name));
   StringRef name = BKE_id_name(id);
   if (name.is_empty()) {
     /* Name is empty or not initialized yet, nothing to remove. */

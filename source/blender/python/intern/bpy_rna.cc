@@ -2555,7 +2555,15 @@ static PyObject *pyrna_prop_collection_subscript_str(BPy_PropertyRNA *self, cons
 
   PYRNA_PROP_CHECK_OBJ(self);
 
-  if (RNA_property_collection_lookup_string_has_fn(self->prop)) {
+  int index;
+  if (RNA_property_collection_lookup_id_name(
+          &self->ptr.value(), self->prop, keyname, false, nullptr, &newptr, &index))
+  {
+    if (newptr.data) {
+      return pyrna_struct_CreatePyObject(&newptr);
+    }
+  }
+  else if (RNA_property_collection_lookup_string_has_fn(self->prop)) {
     if (RNA_property_collection_lookup_string(&self->ptr.value(), self->prop, keyname, &newptr)) {
       return pyrna_struct_CreatePyObject(&newptr);
     }
@@ -2687,17 +2695,29 @@ static int pyrna_prop_collection_subscript_str_lib_pair_ptr(BPy_PropertyRNA *sel
   /* lib is either a valid pointer or nullptr,
    * either way can do direct comparison with id.lib */
 
-  RNA_PROP_BEGIN (&self->ptr.value(), itemptr, self->prop) {
-    ID *id = static_cast<ID *>(itemptr.data); /* Always an ID. */
-    if (id->lib == lib && STREQLEN(keyname, id->name + 2, sizeof(id->name) - 2)) {
-      found = true;
-      if (r_ptr) {
-        *r_ptr = itemptr;
-      }
-      break;
+  PointerRNA indexed_ptr;
+  int index;
+  if (RNA_property_collection_lookup_id_name(
+          &self->ptr.value(), self->prop, keyname, true, lib, &indexed_ptr, &index))
+  {
+    found = indexed_ptr.data != nullptr;
+    if (found && r_ptr) {
+      *r_ptr = indexed_ptr;
     }
   }
-  RNA_PROP_END;
+  else {
+    RNA_PROP_BEGIN (&self->ptr.value(), itemptr, self->prop) {
+      ID *id = static_cast<ID *>(itemptr.data); /* Always an ID. */
+      if (id->lib == lib && STREQLEN(keyname, id->name + 2, sizeof(id->name) - 2)) {
+        found = true;
+        if (r_ptr) {
+          *r_ptr = itemptr;
+        }
+        break;
+      }
+    }
+    RNA_PROP_END;
+  }
 
   /* We may want to fail silently as with collection.get(). */
   if ((found == false) && err_not_found) {

@@ -14,6 +14,7 @@
 #include <fmt/format.h>
 
 #include <cstring>
+#include <mutex>
 #include <optional>
 
 #include "BLI_iterator.h"
@@ -58,6 +59,28 @@
 #include "BLO_read_write.hh"
 
 namespace blender {
+
+struct CollectionObjectNameIndex {
+  struct Item {
+    Object *object;
+    int index;
+  };
+  Map<std::string, Item> direct;
+  Map<std::string, Item> recursive;
+  uint64_t direct_revision = 0;
+  uint64_t recursive_revision = 0;
+};
+
+namespace {
+
+std::mutex collection_name_index_mutex;
+
+}  // namespace
+
+void BKE_collection_object_lookup_tag_dirty()
+{
+  BKE_main_id_lookup_tag_dirty(ID_OB);
+}
 
 static CLG_LogRef LOG = {"object.collection"};
 
@@ -221,6 +244,7 @@ static void collection_foreach_id(ID *id, LibraryForeachIDData *data)
 {
   Collection *collection = id_cast<Collection *>(id);
   const int data_flags = BKE_lib_query_foreachid_process_flags_get(data);
+  const bool is_original = !(collection->id.tag & ID_TAG_COPIED_ON_EVAL);
 
   BKE_LIB_FOREACHID_PROCESS_ID(
       data,
@@ -232,6 +256,10 @@ static void collection_foreach_id(ID *id, LibraryForeachIDData *data)
 
     BKE_LIB_FOREACHID_PROCESS_IDSUPER(
         data, cob.ob, IDWALK_CB_USER | IDWALK_CB_OVERRIDE_LIBRARY_HIERARCHY_DEFAULT);
+
+    if (is_original && cob_ob_old != cob.ob) {
+      BKE_collection_object_lookup_tag_dirty();
+    }
 
     if (collection->runtime->gobject_hash) {
       /* If the remapping does not create inconsistent data (nullptr object pointer or duplicate
@@ -246,10 +274,14 @@ static void collection_foreach_id(ID *id, LibraryForeachIDData *data)
     }
   }
   for (CollectionChild &child : collection->children) {
+    const Collection *old_child = child.collection;
     BKE_LIB_FOREACHID_PROCESS_IDSUPER(data,
                                       child.collection,
                                       IDWALK_CB_NEVER_SELF | IDWALK_CB_USER |
                                           IDWALK_CB_OVERRIDE_LIBRARY_HIERARCHY_DEFAULT);
+    if (is_original && old_child != child.collection) {
+      BKE_collection_object_lookup_tag_dirty();
+    }
   }
   for (CollectionParent &parent : collection->runtime->parents) {
     /* XXX This is very weak. The whole idea of keeping pointers to private IDs is very bad
@@ -946,11 +978,59 @@ ListBaseT<Base> BKE_collection_object_cache_instanced_get(Collection *collection
   return collection->runtime->object_cache_instanced;
 }
 
+Object *BKE_collection_object_lookup_name(Collection &collection,
+                                          const char *name,
+                                          const bool recursive,
+                                          int &r_index)
+{
+  std::lock_guard lock(collection_name_index_mutex);
+  CollectionObjectNameIndex *&index = collection.runtime->object_name_index;
+  if (!index) {
+    index = MEM_new<CollectionObjectNameIndex>(__func__);
+  }
+  const uint64_t revision = BKE_main_id_lookup_revision(ID_OB);
+  auto &by_name = recursive ? index->recursive : index->direct;
+  uint64_t &index_revision = recursive ? index->recursive_revision : index->direct_revision;
+  if (index_revision != revision || by_name.is_empty()) {
+    by_name.clear();
+    int position = 0;
+    auto add = [&](Object *object) {
+      if (object) {
+        by_name.add(object->id.name + 2, {object, position});
+      }
+      position++;
+    };
+    if (recursive) {
+      const ListBaseT<Base> objects = BKE_collection_object_cache_get(&collection);
+      for (const Base &base : objects) {
+        add(base.object);
+      }
+    }
+    else {
+      for (const CollectionObject &cob : collection.gobject) {
+        add(cob.ob);
+      }
+    }
+    index_revision = revision;
+  }
+
+  if (const auto *match = by_name.lookup_ptr_as(StringRef(name))) {
+    r_index = match->index;
+    return match->object;
+  }
+  r_index = -1;
+  return nullptr;
+}
+
 static void collection_object_cache_free(const Main *bmain,
                                          Collection *collection,
                                          const int id_create_flag,
                                          const uint id_recalc_flag)
 {
+  if (BKE_main_id_lookup_enabled() && !(collection->id.tag & ID_TAG_COPIED_ON_EVAL)) {
+    std::lock_guard lock(collection_name_index_mutex);
+    MEM_SAFE_DELETE(collection->runtime->object_name_index);
+  }
   collection->flag &= ~(COLLECTION_HAS_OBJECT_CACHE | COLLECTION_HAS_OBJECT_CACHE_INSTANCED);
   collection->runtime->object_cache.free_no_destruct();
   collection->runtime->object_cache_instanced.free_no_destruct();
@@ -1740,6 +1820,7 @@ bool BKE_collection_object_replace(Main *bmain,
   }
 
   if (!collection->runtime->gobject_hash->contains(ob_new)) {
+    BKE_collection_object_lookup_tag_dirty();
     id_us_min(&cob->ob->id);
     cob->ob = ob_new;
     id_us_plus(&cob->ob->id);
@@ -1797,6 +1878,7 @@ bool BKE_scene_collections_object_remove(Main *bmain, Scene *scene, Object *ob, 
 
 void BKE_collections_object_remove_invalids(Main *bmain)
 {
+  BKE_collection_object_lookup_tag_dirty();
   for (Scene &scene : bmain->scenes) {
     collection_gobject_hash_ensure_fix(bmain, scene.master_collection);
   }

@@ -64,14 +64,24 @@
 - [ ] Phase 0 で優位だった GPU バックエンドの固有最適化に着手し、もう一方での回帰を確認する。
 - [ ] `--vram-stress` で WDDM Shared Usage を計測し、スピルの悪化がないことを確認する。
 
+#### Batch 1 の実測結果
+
+- `SHADER_GRAPH_REUSE`、`TEXTURE_PRELOAD_DEDUP`、`VK_UPLOAD_STAGING`、`VK_READBACK_STAGING` を実装し、Vulkan `medium`（`--vram-stress`）と OpenGL `large` で計測した。4 件とも主要メトリクスの改善が 5% 未満だった。`VK_UPLOAD_STAGING` では `vram_budget` の RAM 使用量も 5.1% 増加した。採用基準の 5% に届かなかったため、4 件とも実装を撤回した。
+
 ### Phase 3 — MCP の反復編集と基本機能
 
-**進捗ステータス**　未着手。最大 3 バッチ。
+**進捗ステータス**　Batch 1 完了。最大 3 バッチ。
 
 - [ ] Depsgraph の差分ノード準備と Collection の所属探索を改善する。
 - [ ] MemFile と EditMesh の Undo で未変更データの処理をスキップする。
 - [ ] 局所メッシュ編集の部分更新、VBO の差分転送、選択 ID の読み戻しを最適化する。
 - [ ] RNA の名前検索を改善し、非表示の UI に関する処理を遅延させる。
+
+#### Batch 1 の実測結果
+
+- 採用 — `BLENDER_VRCHAT_OPT_RNA_NAME_INDEX`。 `rna_lookup_256` は 28.18 → 0.96 ms（−96.6%）。
+- 採用 — `BLENDER_VRCHAT_OPT_DEG_SPARSE`。 `transform_update[0]` は 6.17 → 1.22 ms（−80.2%）、連続 100 回のトランスフォーム更新は 586.1 → 15.2 ms（−97.4%）。
+- 不採用（改善率 5% 未満） — `BLENDER_VRCHAT_OPT_COLLECTION_MEMBERSHIP`。200 コレクションの負荷テストでは 142.9 → 143.4 ms。
 
 ### Phase 4 — ワールド仕上げの I/O・UV・ベイクと横断基盤
 
