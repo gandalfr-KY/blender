@@ -6,7 +6,6 @@
  * \ingroup bke
  */
 
-#include <cstdlib>
 
 #include "CLG_log.h"
 
@@ -613,6 +612,11 @@ int BKE_library_ID_use_ID(ID *id_user, ID *id_used)
 
 static bool library_ID_is_used(Main *bmain, void *idv, const bool check_linked)
 {
+  /* The ID walk only marks usages as indirect when the owning ID is linked. */
+  if (check_linked && bmain->libraries.is_empty() && bmain->curlib == nullptr) {
+    return false;
+  }
+
   IDUsersIter iter;
   MainListsArray lb_array = BKE_main_lists_get(*bmain);
   int i = lb_array.size();
@@ -631,6 +635,9 @@ static bool library_ID_is_used(Main *bmain, void *idv, const bool check_linked)
     for (; id_curr && !is_defined; id_curr = static_cast<ID *>(id_curr->next)) {
       if (id_curr == id) {
         /* We are not interested in self-usages (mostly from drivers or bone constraints...). */
+        continue;
+      }
+      if (check_linked != bool(ID_IS_LINKED(id_curr))) {
         continue;
       }
       iter.curr_id = id_curr;
