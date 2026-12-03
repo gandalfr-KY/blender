@@ -2,12 +2,15 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+from types import SimpleNamespace
+
 import bpy
 from mathutils import Matrix
 import numpy as np
 from ...io.imp.user_extensions import import_user_extensions
 from ...io.imp.gltf2_io_binary import BinaryData
 from ...io.com.constants import DataType, ComponentType
+from ...io.com.performance import gltf_io_fast_enabled
 from ...blender.com.conversion import get_attribute_type
 from ..com.extras import set_extras
 from ..com.gltf2_blender_utils import fast_structured_np_unique
@@ -34,6 +37,7 @@ class BlenderMesh():
 # Maximum number of TEXCOORD_n/COLOR_n sets to import
 UV_MAX = 8
 COLOR_MAX = 8
+_DEFAULT_MESH_OPTIONS = SimpleNamespace(skinning=True, skin_into_bind_pose=True)
 
 
 def create_mesh(gltf, mesh_idx, skin_idx):
@@ -44,17 +48,26 @@ def create_mesh(gltf, mesh_idx, skin_idx):
     name = pymesh.name or 'Mesh_%d' % mesh_idx
     mesh = bpy.data.meshes.new(name)
 
-    # Temporarily parent the mesh to an object.
-    # This is used to set skin weights and shapekeys.
+    fast_without_hooks = gltf_io_fast_enabled() and not gltf.import_user_extensions
+    # Skin weights and shape keys need an object. Hooks can also access the
+    # temporary object while the mesh is being built.
+    needs_object = (
+        not fast_without_hooks
+        or skin_idx is not None
+        or any(name is not None for name in pymesh.shapekey_names)
+    )
     tmp_ob = None
     try:
-        tmp_ob = bpy.data.objects.new('##gltf-import:tmp-object##', mesh)
+        if needs_object:
+            tmp_ob = bpy.data.objects.new('##gltf-import:tmp-object##', mesh)
         do_primitives(gltf, mesh_idx, skin_idx, mesh, tmp_ob)
         set_extras(mesh, gltf.data.meshes[mesh_idx].extras, exclude=['targetNames'])
 
     finally:
         if tmp_ob:
-            bpy.data.objects.remove(tmp_ob)
+            # The ordinary unlink path remaps IDs across the entire file.
+            do_unlink = not fast_without_hooks or tmp_ob.users != 0
+            bpy.data.objects.remove(tmp_ob, do_unlink=do_unlink)
 
     import_user_extensions('gather_import_mesh_after_hook', gltf, pymesh, mesh)
 
@@ -165,10 +178,7 @@ def do_primitives_pointcloud(gltf, mesh_idx, pointcloud):
                 blender_attribute.data.foreach_set('vector', attributes[attr].flatten())
 
 
-def do_primitives(gltf, mesh_idx, skin_idx, mesh, ob):
-    """Put all primitive data into the mesh."""
-    pymesh = gltf.data.meshes[mesh_idx]
-
+def _mesh_options_from_hooks(gltf, pymesh, skin_idx):
     # Use a class here, to be able to pass data by reference to hook (to be able to change them inside hook)
     class IMPORT_mesh_options:
         def __init__(self, skinning: bool = True, skin_into_bind_pose: bool = True):
@@ -177,6 +187,17 @@ def do_primitives(gltf, mesh_idx, skin_idx, mesh, ob):
 
     mesh_options = IMPORT_mesh_options()
     import_user_extensions('gather_import_mesh_options', gltf, mesh_options, pymesh, skin_idx)
+    return mesh_options
+
+
+def do_primitives(gltf, mesh_idx, skin_idx, mesh, ob):
+    """Put all primitive data into the mesh."""
+    pymesh = gltf.data.meshes[mesh_idx]
+
+    if gltf_io_fast_enabled() and not gltf.import_user_extensions:
+        mesh_options = _DEFAULT_MESH_OPTIONS
+    else:
+        mesh_options = _mesh_options_from_hooks(gltf, pymesh, skin_idx)
 
     # Scan the primitives to find out what we need to create
 

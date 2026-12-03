@@ -17,6 +17,9 @@
 
 import sys
 import traceback
+from types import FunctionType
+
+from .performance import gltf_io_fast_enabled
 
 
 def from_int(x):
@@ -30,6 +33,13 @@ def from_none(x):
 
 
 def from_union(fs, x):
+    # Generated nullable fields end with from_none. Avoid throwing and
+    # retaining an AssertionError for the missing value of each such field.
+    if x is None and type(fs) is list and len(fs) == 2 and fs[1] is from_none and gltf_io_fast_enabled():
+        converter = fs[0]
+        if type(converter) is FunctionType and converter.__module__ == __name__:
+            return None
+
     tracebacks = []
     for f in fs:
         try:
@@ -100,6 +110,8 @@ def from_extension(x):
 
 
 def from_extra(x):
+    if x is None and gltf_io_fast_enabled():
+        return None
     return extension_to_dict(x)
 
 

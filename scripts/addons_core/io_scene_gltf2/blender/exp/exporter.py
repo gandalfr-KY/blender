@@ -12,10 +12,14 @@ from ...io.com import gltf2_io, gltf2_io_extensions
 from ...io.exp.meshopt import MeshoptEncoder
 from ...io.com.path import uri_to_path
 from ...io.com.constants import ComponentType, DataType
+from ...io.com.performance import gltf_io_fast_enabled
 from ...io.exp import binary_data as gltf2_io_binary_data, buffer as gltf2_io_buffer, image_data as gltf2_io_image_data
 from ...io.exp.user_extensions import export_user_extensions
 from .accessors import gather_accessor
 from .material.image import get_gltf_image_from_blender_image
+
+
+_PRIMITIVE_TYPES = {type(None), bool, int, float, str}
 
 
 class AdditionalData:
@@ -33,6 +37,9 @@ class GlTF2Exporter:
     def __init__(self, export_settings):
         self.export_settings = export_settings
         self.__finalized = False
+        # User extensions can change schema classes and edit the root arrays.
+        self.__fast = (gltf_io_fast_enabled() and not export_settings['gltf_user_extensions']
+                       and not export_settings.get('pre_export_callbacks'))
 
         copyright = export_settings['gltf_copyright'] or None
         asset = gltf2_io.Asset(
@@ -96,6 +103,8 @@ class GlTF2Exporter:
             gltf2_io.Texture: self.__gltf.textures
         }
 
+        self.__root_indices = {} if self.__fast else None
+
         self.__propertyTypeLookup = [
             gltf2_io.AccessorSparseIndices,
             gltf2_io.AccessorSparse,
@@ -112,6 +121,8 @@ class GlTF2Exporter:
             gltf2_io.MaterialNormalTextureInfoClass,
             gltf2_io.MaterialOcclusionTextureInfoClass
         ]
+        if self.__fast:
+            self.__propertyTypeLookup = set(self.__propertyTypeLookup)
 
         self.__traverse(asset)
 
@@ -506,10 +517,26 @@ class GlTF2Exporter:
         :param property: A property type object that should be converted to a reference
         :return: a reference or the object itself if it is not child or root
         """
-        gltf_list = self.__childOfRootPropertyTypeLookup.get(type(property), None)
+        property_type = type(property)
+        gltf_list = self.__childOfRootPropertyTypeLookup.get(property_type)
         if gltf_list is None:
             # The object is not of a child of root --> don't convert to reference
             return property
+
+        if self.__root_indices is not None:
+            # Built-in schema objects use identity equality. Keep the index on
+            # the same root array used by the legacy path, including during
+            # GPU instancing's later remapping of node and animation indices.
+            indices = self.__root_indices.get(property_type)
+            if indices is None:
+                indices = {}
+                for idx, obj in enumerate(gltf_list):
+                    indices.setdefault(obj, idx)
+                self.__root_indices[property_type] = indices
+            index = indices.setdefault(property, len(gltf_list))
+            if index == len(gltf_list):
+                gltf_list.append(property)
+            return index
 
         return self.__append_unique_and_get_index(gltf_list, property)
 
@@ -545,15 +572,17 @@ class GlTF2Exporter:
         self.__traverse(self.__gltf.extensions)
 
     def __traverse_property(self, node):
-        for member_name in [a for a in dir(node) if not a.startswith('__') and not callable(getattr(node, a))]:
-            new_value = self.__traverse(getattr(node, member_name))
-            setattr(node, member_name, new_value)  # usually this is the same as before
-
-            # # TODO: maybe with extensions hooks we can find a more elegant solution
-            # if member_name == "extensions" and new_value is not None:
-            #     for extension_name in new_value.keys():
-            #         self.__append_unique_and_get_index(self.__gltf.extensions_used, extension_name)
-            #         self.__append_unique_and_get_index(self.__gltf.extensions_required, extension_name)
+        if self.__fast:
+            members = vars(node)
+            # Match dir()'s field order, since traversal assigns array indices.
+            for name in sorted(members):
+                value = members[name]
+                if type(value) not in _PRIMITIVE_TYPES:
+                    members[name] = self.__traverse(value)
+        else:
+            for member_name in [a for a in dir(node) if not a.startswith('__') and not callable(getattr(node, a))]:
+                new_value = self.__traverse(getattr(node, member_name))
+                setattr(node, member_name, new_value)
 
         if self.export_settings['gltf_trs_w_animation_pointer'] is True:
             if type(node) is gltf2_io.AnimationChannelTarget:
@@ -596,8 +625,12 @@ class GlTF2Exporter:
         The tree is traversed downwards until a primitive is reached. Then any ChildOfRoot property
         is stored in the according list in the glTF and replaced with a index reference in the upper level.
         """
+        node_type = type(node)
+        if self.__fast and node_type in _PRIMITIVE_TYPES:
+            return node
+
         # traverse nodes of a child of root property type and add them to the glTF root
-        if type(node) in self.__childOfRootPropertyTypeLookup:
+        if node_type in self.__childOfRootPropertyTypeLookup:
             node = self.__traverse_property(node)
             idx = self.__to_reference(node)
             # child of root properties are only present at root level --> replace with index in upper level
@@ -615,7 +648,7 @@ class GlTF2Exporter:
             return node
 
         # traverse into any other property
-        if type(node) in self.__propertyTypeLookup:
+        if node_type in self.__propertyTypeLookup:
             return self.__traverse_property(node)
 
         # binary data needs to be moved to a buffer and referenced with a buffer view

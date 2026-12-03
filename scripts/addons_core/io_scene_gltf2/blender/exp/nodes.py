@@ -7,6 +7,7 @@ from mathutils import Matrix, Quaternion, Vector
 
 from ...io.com import gltf2_io
 from ...io.com import gltf2_io_extensions
+from ...io.com.performance import gltf_io_fast_enabled
 from ...io.exp.user_extensions import export_user_extensions
 from ..com.extras import generate_extras, BLACK_LIST
 from ..com.blender_default import LIGHTS
@@ -32,16 +33,8 @@ def gather_node(vnode, export_settings):
     if skin is not None:
         vnode.skin = skin
 
-    # Hook to check if we should export mesh or not (force it to None)
-
-    class GltfHookNodeMesh:
-        def __init__(self):
-            self.export_mesh = True
-
-    gltf_hook_node_mesh = GltfHookNodeMesh()
-
-    export_user_extensions('gather_node_mesh_hook', export_settings, gltf_hook_node_mesh, blender_object)
-    if gltf_hook_node_mesh.export_mesh is True:
+    if (gltf_io_fast_enabled() and not export_settings['gltf_user_extensions']) or \
+            __should_export_mesh(blender_object, export_settings):
         mesh = __gather_mesh(vnode, blender_object, export_settings)
     else:
         mesh = None
@@ -77,6 +70,17 @@ def gather_node(vnode, export_settings):
     vnode.node = node
 
     return node
+
+
+def __should_export_mesh(blender_object, export_settings):
+    # Hook to check if we should export mesh or not (force it to None)
+    class GltfHookNodeMesh:
+        def __init__(self):
+            self.export_mesh = True
+
+    gltf_hook_node_mesh = GltfHookNodeMesh()
+    export_user_extensions('gather_node_mesh_hook', export_settings, gltf_hook_node_mesh, blender_object)
+    return gltf_hook_node_mesh.export_mesh is True
 
 
 def __gather_camera(vnode, export_settings):
@@ -436,6 +440,8 @@ def __gather_mesh_from_blender_nonmesh(blender_object, export_settings):
 def __gather_name(blender_object, export_settings):
 
     new_name = blender_object.name if blender_object else "GN Instance"
+    if gltf_io_fast_enabled() and not export_settings['gltf_user_extensions']:
+        return new_name
 
     class GltfHookName:
         def __init__(self, name):

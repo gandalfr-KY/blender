@@ -7,6 +7,7 @@ from copy import deepcopy
 from mathutils import Vector
 from ...blender.com.data_path import get_sk_exported
 from ...io.com.constants import ROUNDING_DIGIT
+from ...io.com.performance import gltf_io_fast_enabled
 from ...io.exp.user_extensions import export_user_extensions
 from ...io.com import constants as gltf2_io_constants
 from ..com import conversion as gltf2_blender_conversion
@@ -175,14 +176,20 @@ class PrimitiveCreator:
 
     def define_attributes(self):
 
-        class KeepAttribute:
-            def __init__(self, attr_name):
-                self.attr_name = attr_name
-                # By default, keep only custom attributes (starting with _ or KHR_)
-                self.keep = attr_name.startswith("_") or attr_name.startswith("KHR_")
+        if gltf_io_fast_enabled() and self.export_settings['gltf_attributes'] is False:
+            attributes = ()
+        else:
+            attributes = self.blender_mesh.attributes
+
+        if attributes:
+            class KeepAttribute:
+                def __init__(self, attr_name):
+                    self.attr_name = attr_name
+                    # By default, keep only custom attributes (starting with _ or KHR_)
+                    self.keep = attr_name.startswith("_") or attr_name.startswith("KHR_")
 
         # Manage attributes
-        for blender_attribute_index, blender_attribute in enumerate(self.blender_mesh.attributes):
+        for blender_attribute_index, blender_attribute in enumerate(attributes):
 
             attr = {}
             attr['blender_attribute_index'] = blender_attribute_index

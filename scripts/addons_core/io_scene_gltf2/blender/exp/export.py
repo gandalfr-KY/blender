@@ -13,6 +13,7 @@ import traceback
 from ...io.exp import export as gltf2_io_export
 from ...io.exp import draco as gltf2_io_draco_compression_extension
 from ...io.exp.user_extensions import export_user_extensions
+from ...io.com.performance import gltf_io_fast_enabled
 from ..com import json_util
 from . import gather as gltf2_blender_gather
 from .exporter import GlTF2Exporter
@@ -75,11 +76,15 @@ def __export(export_settings):
     # Detect extensions that are animated
     # If they are not animated, we can remove the extension if it is empty (all default values), and if default values don't change the shader
     # But if they are animated, we need to keep the extension, even if it is empty
-    __detect_animated_extensions(exporter.glTF.to_dict(), export_settings)
+    schema_json = exporter.glTF.to_dict()
+    __detect_animated_extensions(schema_json, export_settings)
 
     # now that addons possibly add some fields in json, we can fix if needed
     # Also deleting no more needed extensions, based on what we detected above
-    json = __fix_json(exporter.glTF.to_dict(), export_settings, passthrough_extensions)
+    if (not gltf_io_fast_enabled() or export_settings['gltf_user_extensions']
+            or export_settings.get('pre_export_callbacks')):
+        schema_json = exporter.glTF.to_dict()
+    json = __fix_json(schema_json, export_settings, passthrough_extensions)
 
     # IOR is a special case where we need to export only if some other extensions are used
     __check_ior(json, export_settings)
@@ -495,7 +500,30 @@ def __postprocess_with_gltfpack(export_settings):
         export_settings['log'].error("Calling gltfpack was not successful")
 
 
-def __fix_json(obj, export_settings, passthrough_extensions=[]):
+_ALLOWED_EMPTY_COLLECTIONS = {"KHR_materials_unlit"}
+_ALLOWED_EMPTY_COLLECTIONS_IF_ANIMATED = {
+    "KHR_materials_specular",
+    "KHR_materials_clearcoat",
+    "KHR_texture_transform",
+    "KHR_materials_emissive_strength",
+    "KHR_materials_ior",
+    "KHR_materials_iridescence",
+    "KHR_materials_sheen",
+    "KHR_materials_transmission",
+    "KHR_materials_volume",
+    "KHR_lights_punctual",
+    "KHR_materials_anisotropy",
+    "KHR_materials_dispersion",
+}
+
+
+def __fix_json(obj, export_settings, passthrough_extensions=()):
+    include_value = (__should_include_json_value_fast if gltf_io_fast_enabled()
+                     else __should_include_json_value)
+    return __fix_json_recursive(obj, export_settings, passthrough_extensions, include_value)
+
+
+def __fix_json_recursive(obj, export_settings, passthrough_extensions, include_value):
     # TODO: move to custom JSON encoder
     fixed = obj
     if isinstance(obj, dict):
@@ -504,21 +532,31 @@ def __fix_json(obj, export_settings, passthrough_extensions=[]):
             if key == 'extras' and value is not None:
                 fixed[key] = value
                 continue
-            if not __should_include_json_value(key, value, export_settings):
+            if not include_value(key, value, export_settings):
                 continue
             if key in passthrough_extensions and value is not None:
                 fixed[key] = value
                 continue
-            fixed[key] = __fix_json(value, export_settings, passthrough_extensions)
+            fixed[key] = __fix_json_recursive(value, export_settings, passthrough_extensions, include_value)
     elif isinstance(obj, list):
         fixed = []
         for value in obj:
-            fixed.append(__fix_json(value, export_settings, passthrough_extensions))
+            fixed.append(__fix_json_recursive(value, export_settings, passthrough_extensions, include_value))
     elif isinstance(obj, float):
         # force floats to int, if they are integers (prevent INTEGER_WRITTEN_AS_FLOAT validator warnings)
         if int(obj) == obj:
             return int(obj)
     return fixed
+
+
+def __should_include_json_value_fast(key, value, export_settings):
+    if value is None:
+        return False
+    if __is_empty_collection(value) and key not in _ALLOWED_EMPTY_COLLECTIONS:
+        if key not in _ALLOWED_EMPTY_COLLECTIONS_IF_ANIMATED or key not in export_settings['gltf_animated_extensions']:
+            return False
+    export_settings['gltf_need_to_keep_extension_declaration'].append(key)
+    return True
 
 
 def __should_include_json_value(key, value, export_settings):

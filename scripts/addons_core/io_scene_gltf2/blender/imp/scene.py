@@ -8,6 +8,7 @@ from .node import BlenderNode
 from .animation import BlenderAnimation
 from .vnode import VNode, compute_vnodes
 from ..com.extras import set_extras
+from ...io.com.performance import gltf_io_fast_enabled
 from ...io.imp.user_extensions import import_user_extensions
 
 
@@ -95,12 +96,26 @@ class BlenderScene():
     @staticmethod
     def select_imported_objects(gltf):
         """Select all (and only) the imported objects."""
+        fast = (gltf_io_fast_enabled() and bpy.app.background and not gltf.import_user_extensions
+                and not isinstance(bpy.context.space_data, bpy.types.SpaceView3D))
+        view_layer = bpy.context.view_layer if fast else None
         if bpy.ops.object.select_all.poll():
-            bpy.ops.object.select_all(action='DESELECT')
+            if fast:
+                # Match the operator's deselection of visible objects. In
+                # background mode there are no viewport selection filters,
+                # and direct RNA calls avoid an intermediate depsgraph update.
+                for obj in view_layer.objects:
+                    if obj.select_get(view_layer=view_layer) and obj.visible_get(view_layer=view_layer):
+                        obj.select_set(False, view_layer=view_layer)
+            else:
+                bpy.ops.object.select_all(action='DESELECT')
 
         for vnode in gltf.vnodes.values():
             if vnode.type == VNode.Object:
-                vnode.blender_object.select_set(state=True)
+                if fast:
+                    vnode.blender_object.select_set(True, view_layer=view_layer)
+                else:
+                    vnode.blender_object.select_set(state=True)
 
     @staticmethod
     def set_active_object(gltf):
