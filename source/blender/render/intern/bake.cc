@@ -49,17 +49,21 @@
  * For a complete implementation example look at the Cycles Bake commit.
  */
 
+#include <algorithm>
 #include <climits>
+#include <cstdlib>
 #include <cstring>
 
 #include "BLI_string_ref.hh"
 #include "MEM_guardedalloc.h"
 
+#include "BLI_array.hh"
 #include "BLI_index_range.hh"
 #include "BLI_math_geom.h"
 #include "BLI_math_matrix.h"
 #include "BLI_math_vector.h"
 #include "BLI_task.hh"
+#include "BLI_vector.hh"
 
 #include "BKE_attribute.hh"
 #include "BKE_bvhutils.hh"
@@ -751,6 +755,17 @@ void RE_bake_pixels_populate(Mesh *mesh,
                                                               bke::AttrDomain::Face);
 
   const int materials_num = targets->materials_num;
+  const char *env = std::getenv("BLENDER_VRCHAT_OPT_BAKE_IMAGE_INDEX");
+  const bool use_image_index = !(env && std::strcmp(env, "0") == 0);
+  Array<Vector<int, 1>> material_image_ids(use_image_index ? std::max(materials_num, 1) : 0);
+  for (const int material_index : material_image_ids.index_range()) {
+    const Image *image = materials_num > 0 ? targets->material_to_image[material_index] : nullptr;
+    for (int image_id = 0; image_id < targets->images_num; image_id++) {
+      if (targets->images[image_id].image == image) {
+        material_image_ids[material_index].append(image_id);
+      }
+    }
+  }
 
   for (int i = 0; i < tottri; i++) {
     const int3 &tri = corner_tris[i];
@@ -762,10 +777,16 @@ void RE_bake_pixels_populate(Mesh *mesh,
     const int material_index = (!material_indices.is_empty() && materials_num) ?
                                    clamp_i(material_indices[face_i], 0, materials_num - 1) :
                                    0;
-    Image *image = targets->material_to_image[material_index];
-    for (int image_id = 0; image_id < targets->images_num; image_id++) {
+    const Image *image = !use_image_index && materials_num > 0 ?
+                             targets->material_to_image[material_index] :
+                             nullptr;
+    const Span<int> image_ids = use_image_index ? material_image_ids[material_index].as_span() :
+                                                 Span<int>();
+    const int image_count = use_image_index ? image_ids.size() : targets->images_num;
+    for (int image_index = 0; image_index < image_count; image_index++) {
+      const int image_id = use_image_index ? image_ids[image_index] : image_index;
       BakeImage *bk_image = &targets->images[image_id];
-      if (bk_image->image != image) {
+      if (!use_image_index && bk_image->image != image) {
         continue;
       }
 
