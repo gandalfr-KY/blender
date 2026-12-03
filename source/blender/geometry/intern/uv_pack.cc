@@ -10,8 +10,6 @@
 
 #include <array>
 #include <cmath>
-#include <cstdlib>
-#include <cstring>
 #include <limits>
 
 #include "BKE_global.hh"
@@ -1167,12 +1165,7 @@ class Occupancy {
                        const float margin,
                        const bool write) const;
 
-  /* Write or Query an island on the bitmap. */
-  float trace_island(const PackIsland *island,
-                     const UVPhi phi,
-                     const float scale,
-                     const float margin,
-                     const bool write) const;
+  void write_island(const PackIsland *island, UVPhi phi, float scale, float margin) const;
   float trace_island(const IslandSearchGeometry &geometry, float2 delta, float margin) const;
 
   static constexpr int bitmap_radix = 800; /* Width and Height of `bitmap`. */
@@ -1192,7 +1185,6 @@ class Occupancy {
   mutable Array<RowMinima> row_minima_;
   mutable rcti written_bounds_;
 
-  template<bool FastSearch>
   float trace_triangle(const float2 &uv0,
                        const float2 &uv1,
                        const float2 &uv2,
@@ -1200,10 +1192,9 @@ class Occupancy {
                        float margin,
                        bool write) const;
 
-  template<bool FastSearch> struct TriangleDistance;
+  struct TriangleDistance;
 
-  template<bool FastSearch>
-  float trace_triangle_blocked(const TriangleDistance<FastSearch> &triangle,
+  float trace_triangle_blocked(const TriangleDistance &triangle,
                                int ix0,
                                int iy0,
                                int ix1,
@@ -1218,27 +1209,9 @@ class Occupancy {
   mutable uint triangle_hint_;     /* Hint to a previously suspected overlapping triangle. */
 };
 
-static bool use_occupancy_pyramid()
-{
-  static const bool enabled = [] {
-    const char *value = std::getenv("BLENDER_VRCHAT_OPT_UV_PACK_OCCUPANCY_PYRAMID");
-    return value == nullptr || std::strcmp(value, "0") != 0;
-  }();
-  return enabled;
-}
-
-static bool use_fast_search()
-{
-  static const bool enabled = [] {
-    const char *v = std::getenv("BLENDER_VRCHAT_OPT_UV_PACK_FAST_SEARCH");
-    return !(v && std::strcmp(v, "0") == 0);
-  }();
-  return enabled;
-}
-
 Occupancy::Occupancy(const float initial_scale)
     : bitmap_(bitmap_radix * bitmap_radix, false),
-      row_minima_(use_occupancy_pyramid() ? bitmap_radix : 0)
+      row_minima_(bitmap_radix)
 {
   increase_scale();
   bitmap_scale_reciprocal = bitmap_radix / initial_scale; /* Actually set the value. */
@@ -1269,25 +1242,19 @@ void Occupancy::clear()
   triangle_hint_ = 0;
 }
 
-template<bool FastSearch> struct Occupancy::TriangleDistance {
+struct Occupancy::TriangleDistance {
   struct Edge {
-    float2 start, end;
+    float2 start;
     float2 direction;
     float length_squared;
 
-    Edge(const float2 start, const float2 end) : start(start), end(end)
+    Edge(const float2 start, const float2 end)
+        : start(start), direction(end - start), length_squared(math::length_squared(direction))
     {
-      if constexpr (FastSearch) {
-        direction = end - start;
-        length_squared = math::length_squared(direction);
-      }
     }
 
     float distance_squared(const float2 probe) const
     {
-      if constexpr (!FastSearch) {
-        return dist_signed_squared_to_edge(probe, start, end);
-      }
       return dist_signed_squared_to_edge(probe - start, direction, length_squared);
     }
 
@@ -1346,8 +1313,7 @@ template<bool FastSearch> struct Occupancy::TriangleDistance {
   }
 };
 
-template<bool FastSearch>
-float Occupancy::trace_triangle_blocked(const TriangleDistance<FastSearch> &triangle,
+float Occupancy::trace_triangle_blocked(const TriangleDistance &triangle,
                                         const int ix0,
                                         const int iy0,
                                         const int ix1,
@@ -1386,15 +1352,13 @@ float Occupancy::trace_triangle_blocked(const TriangleDistance<FastSearch> &tria
         x = group_first - 1;
         continue;
       }
-      if constexpr (FastSearch) {
-        /* Use the same extent test with lower bounds on both distances. Any group
-         * that can contain a hit is still scanned in the original pixel order. */
-        if (x - group_first >= block_width &&
-            epsilon - triangle.lower_bound(y, group_first, x) - minima.groups[group] <= 0.0f)
-        {
-          x = group_first - 1;
-          continue;
-        }
+      /* Use the same extent test with lower bounds on both distances. Any group
+       * that can contain a hit is still scanned in the original pixel order. */
+      if (x - group_first >= block_width &&
+          epsilon - triangle.lower_bound(y, group_first, x) - minima.groups[group] <= 0.0f)
+      {
+        x = group_first - 1;
+        continue;
       }
       while (x >= group_first) {
         const int block = x / block_width;
@@ -1429,11 +1393,7 @@ float Occupancy::trace_triangle(const float2 &uv0,
                                 const float margin,
                                 const bool write) const
 {
-  const rctf bounds = triangle_bounds(uv0, uv1, uv2);
-  if (use_fast_search()) {
-    return trace_triangle<true>(uv0, uv1, uv2, bounds, margin, write);
-  }
-  return trace_triangle<false>(uv0, uv1, uv2, bounds, margin, write);
+  return trace_triangle(uv0, uv1, uv2, triangle_bounds(uv0, uv1, uv2), margin, write);
 }
 
 rcti Occupancy::raster_bounds(const rctf &bounds, const float spread) const
@@ -1451,7 +1411,6 @@ float Occupancy::raster_epsilon(const float margin) const
   return std::max(0.7071f, 2 * margin * bitmap_scale_reciprocal);
 }
 
-template<bool FastSearch>
 float Occupancy::trace_triangle(const float2 &uv0,
                                 const float2 &uv1,
                                 const float2 &uv2,
@@ -1461,20 +1420,18 @@ float Occupancy::trace_triangle(const float2 &uv0,
 {
   rcti rect = raster_bounds(bounds, write ? margin * 2 : 0.0f);
   const float epsilon = raster_epsilon(margin);
-  if constexpr (FastSearch) {
-    if (write && rect.xmin < rect.xmax && rect.ymin < rect.ymax) {
-      BLI_rcti_union(&written_bounds_, &rect);
-    }
-    else if (!write && epsilon < terminal) {
-      /* Unwritten pixels have distance `terminal`. The witness itself must come from a
-       * written pixel when epsilon is below that distance. */
-      if (!BLI_rcti_isect(&rect, &written_bounds_, &rect)) {
-        return -1.0f;
-      }
-    }
-    if (rect.xmin >= rect.xmax || rect.ymin >= rect.ymax) {
+  if (write && rect.xmin < rect.xmax && rect.ymin < rect.ymax) {
+    BLI_rcti_union(&written_bounds_, &rect);
+  }
+  else if (!write && epsilon < terminal) {
+    /* Unwritten pixels have distance `terminal`. The witness itself must come from a
+     * written pixel when epsilon is below that distance. */
+    if (!BLI_rcti_isect(&rect, &written_bounds_, &rect)) {
       return -1.0f;
     }
+  }
+  if (rect.xmin >= rect.xmax || rect.ymin >= rect.ymax) {
+    return -1.0f;
   }
   const int ix0 = rect.xmin, ix1 = rect.xmax;
   const int iy0 = rect.ymin, iy1 = rect.ymax;
@@ -1484,7 +1441,7 @@ float Occupancy::trace_triangle(const float2 &uv0,
 
   /* The translation and bitmap scaling round each vertex independently. Form the edges
    * from those rounded vertices so distances and extent-based stepping remain identical. */
-  const TriangleDistance<FastSearch> triangle{{uv0s, uv1s}, {uv1s, uv2s}, {uv2s, uv0s}};
+  const TriangleDistance triangle{{uv0s, uv1s}, {uv1s, uv2s}, {uv2s, uv0s}};
 
   if (!write) {
     if (ix0 <= witness_.x && witness_.x < ix1) {
@@ -1500,30 +1457,7 @@ float Occupancy::trace_triangle(const float2 &uv0,
   }
 
   /* Iterate in opposite direction to outer search to improve witness effectiveness. */
-  if (!row_minima_.is_empty()) {
-    return trace_triangle_blocked(triangle, ix0, iy0, ix1, iy1, epsilon, write);
-  }
-  for (int y = iy1 - 1; y >= iy0; y--) {
-    for (int x = ix1 - 1; x >= ix0; x--) {
-      float *hotspot = &bitmap_[y * bitmap_radix + x];
-      if (!write && *hotspot > epsilon) {
-        continue;
-      }
-      const float2 probe(x, y);
-      const float distance = triangle.distance(probe);
-      if (write) {
-        *hotspot = min_ff(distance, *hotspot);
-        continue;
-      }
-      const float extent = epsilon - distance - *hotspot;
-      if (extent > 0.0f) {
-        witness_ = probe;
-        witness_distance_ = *hotspot;
-        return extent; /* Occupied. */
-      }
-    }
-  }
-  return -1.0f; /* Available. */
+  return trace_triangle_blocked(triangle, ix0, iy0, ix1, iy1, epsilon, write);
 }
 
 float2 PackIsland::get_diagonal_support(const float scale,
@@ -1555,19 +1489,11 @@ float2 PackIsland::get_diagonal_support(const float scale,
   return float2(sx + sy * 0.7071f + margin, sx * 0.7071f + sy + margin); /* Upper bound. */
 }
 
-float Occupancy::trace_island(const PackIsland *island,
-                              const UVPhi phi,
-                              const float scale,
-                              const float margin,
-                              const bool write) const
+void Occupancy::write_island(const PackIsland *island,
+                             const UVPhi phi,
+                             const float scale,
+                             const float margin) const
 {
-  const float2 diagonal_support = island->get_diagonal_support(scale, phi.rotation, margin);
-
-  if (!write) {
-    if (phi.translation.x < diagonal_support.x || phi.translation.y < diagonal_support.y) {
-      return terminal; /* Occupied. */
-    }
-  }
   float matrix[2][2];
   island->build_transformation(scale, phi.rotation, matrix);
   float2 pivot_transformed;
@@ -1590,14 +1516,8 @@ float Occupancy::trace_island(const PackIsland *island,
     mul_v2_m2v2(uv0, matrix, island->triangle_vertices_[j]);
     mul_v2_m2v2(uv1, matrix, island->triangle_vertices_[j + 1]);
     mul_v2_m2v2(uv2, matrix, island->triangle_vertices_[j + 2]);
-    const float extent = trace_triangle(uv0 + delta, uv1 + delta, uv2 + delta, margin, write);
-
-    if (!write && extent >= 0.0f) {
-      triangle_hint_ = j;
-      return extent; /* Occupied. */
-    }
+    trace_triangle(uv0 + delta, uv1 + delta, uv2 + delta, margin, true);
   }
-  return -1.0f; /* Available. */
 }
 
 void IslandSearchGeometry::prepare(const PackIsland &island,
@@ -1644,12 +1564,12 @@ float Occupancy::trace_island(const IslandSearchGeometry &geometry,
   for (uint i = 0; i < vert_count; i += 3) {
     const uint j = (i + triangle_hint_) % vert_count;
     const SearchTriangle &triangle = geometry.triangles[j / 3];
-    const float extent = trace_triangle<true>(triangle.uv0 + delta,
-                                              triangle.uv1 + delta,
-                                              triangle.uv2 + delta,
-                                              translate_bounds(triangle.bounds, delta),
-                                              margin,
-                                              false);
+    const float extent = trace_triangle(triangle.uv0 + delta,
+                                         triangle.uv1 + delta,
+                                         triangle.uv2 + delta,
+                                         translate_bounds(triangle.bounds, delta),
+                                         margin,
+                                         false);
     if (extent >= 0.0f) {
       triangle_hint_ = j;
       return extent;
@@ -1666,7 +1586,7 @@ static UVPhi find_best_fit_for_island(const PackIsland *island,
                                       /* TODO: const bool reflect, */
                                       const float margin,
                                       const float target_aspect_y,
-                                      IslandSearchGeometry *search_geometry)
+                                      IslandSearchGeometry &search_geometry)
 {
   /* Discussion: Different xatlas implementation make different choices here, either
    * fixing the output bitmap size before packing begins, or sometimes allowing
@@ -1702,17 +1622,14 @@ static UVPhi find_best_fit_for_island(const PackIsland *island,
   const float2 support_diagonal = island->get_diagonal_support(scale, phi.rotation, 0.0f);
   const float2 margin_support = island->get_diagonal_support(scale, phi.rotation, margin);
   const auto trace = [&]() {
-    if (search_geometry == nullptr) {
-      return occupancy.trace_island(island, phi, scale, margin, false);
-    }
     if (phi.translation.x < margin_support.x || phi.translation.y < margin_support.y) {
       return Occupancy::terminal; /* Rejected by the packing boundary. */
     }
-    if (search_geometry->triangles.is_empty()) {
-      search_geometry->prepare(*island, scale, phi.rotation);
+    if (search_geometry.triangles.is_empty()) {
+      search_geometry.prepare(*island, scale, phi.rotation);
     }
     return occupancy.trace_island(
-        *search_geometry, phi.translation - search_geometry->pivot, margin);
+        search_geometry, phi.translation - search_geometry.pivot, margin);
   };
 
   /* Scan using an "Alpaca"-style search, first horizontally using "less-than". */
@@ -1966,7 +1883,6 @@ static int64_t pack_island_xatlas(const Span<UVAABBIsland *> island_indices,
    * TODO(@ideasman42): investigate how other XATLAS implementation handle this,
    * as this just avoids hanging, ideally these cases wouldn't perform so poorly. */
   int increase_scale_remaining = 32;
-  const bool fast_search = use_fast_search();
   /* Cache one island's orientations across scan lines and bitmap resizes. Candidate
    * order matters because the witness and triangle hint affect later extent estimates. */
   std::array<IslandSearchGeometry, 4> search_geometry;
@@ -1991,7 +1907,7 @@ static int64_t pack_island_xatlas(const Span<UVAABBIsland *> island_indices,
       const int64_t island_index = island_indices[traced_islands]->index;
       PackIsland *island = islands[island_index];
       const float island_scale = island->can_scale_(params) ? scale : 1.0f;
-      occupancy.trace_island(island, phis[island_index], island_scale, margin, true);
+      occupancy.write_island(island, phis[island_index], island_scale, margin);
       traced_islands++;
     }
 
@@ -2028,7 +1944,7 @@ static int64_t pack_island_xatlas(const Span<UVAABBIsland *> island_indices,
                                      angle_90_multiple,
                                      margin,
                                      params.target_aspect_y,
-                                     fast_search ? &search_geometry[angle_90_multiple] : nullptr);
+                                     search_geometry[angle_90_multiple]);
       if (phi.is_valid()) {
         break;
       }
@@ -2168,23 +2084,15 @@ static float pack_islands_scale_margin(const Span<PackIsland *> islands,
   const bool all_can_rotate = can_rotate(islands, params);
 
   /* First, copy information from our input into the AABB structure. */
-  const bool contiguous = use_occupancy_pyramid();
-  Array<UVAABBIsland> storage(contiguous ? islands.size() : 0);
-  Array<UVAABBIsland *> aabbs(islands.size(), nullptr);
-  BLI_SCOPED_DEFER([&]() {
-    if (!contiguous) {
-      for (UVAABBIsland *aabb : aabbs) {
-        delete aabb;
-      }
-    }
-  });
+  Array<UVAABBIsland> storage(islands.size());
+  Array<UVAABBIsland *> aabbs(islands.size());
   for (const int64_t i : islands.index_range()) {
     PackIsland *pack_island = islands[i];
     float island_scale = scale;
     if (!pack_island->can_scale_(params)) {
       island_scale = 1.0f;
     }
-    UVAABBIsland *aabb = contiguous ? &storage[i] : new UVAABBIsland();
+    UVAABBIsland *aabb = &storage[i];
     aabb->index = i;
     aabb->uv_diagonal.x = pack_island->half_diagonal_.x * 2 * island_scale + 2 * margin;
     aabb->uv_diagonal.y = pack_island->half_diagonal_.y * 2 * island_scale + 2 * margin;
@@ -2539,15 +2447,16 @@ class IslandOverlapIndex {
 
   static Node bounds(const float2 &pivot, const float2 &half_diagonal)
   {
+    const float infinity = std::numeric_limits<float>::infinity();
     Node result{pivot - half_diagonal, pivot + half_diagonal, true};
-    /* The original overlap test treats an unordered comparison as a possible overlap. */
+    /* Keep unordered comparisons and round the endpoints outward for large UV coordinates. */
     for (int axis = 0; axis < 2; axis++) {
-      if (std::isnan(result.min[axis])) {
-        result.min[axis] = -std::numeric_limits<float>::infinity();
-      }
-      if (std::isnan(result.max[axis])) {
-        result.max[axis] = std::numeric_limits<float>::infinity();
-      }
+      result.min[axis] = std::isnan(result.min[axis]) ?
+                             -infinity :
+                             std::nextafterf(result.min[axis], -infinity);
+      result.max[axis] = std::isnan(result.max[axis]) ?
+                             infinity :
+                             std::nextafterf(result.max[axis], infinity);
     }
     return result;
   }
@@ -2633,11 +2542,7 @@ class OverlapMerger {
                                     const UVPackIsland_Params &params)
   {
 
-    static const bool use_overlap_index = [] {
-      const char *value = std::getenv("BLENDER_VRCHAT_OPT_UV_OVERLAP_INDEX");
-      return value == nullptr || std::strcmp(value, "0") != 0;
-    }();
-    const bool indexed = use_overlap_index && islands.size() >= 32;
+    const bool indexed = islands.size() >= 32;
     IslandOverlapIndex index(indexed ? islands.size() : 0);
     Vector<PackIsland *> sub_islands;
     Vector<PackIsland *> merge_trace;

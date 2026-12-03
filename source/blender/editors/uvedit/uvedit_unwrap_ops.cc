@@ -8,7 +8,6 @@
 
 #include <cmath>
 #include <cstdlib>
-#include <cstring>
 
 #include "MEM_guardedalloc.h"
 
@@ -3169,24 +3168,20 @@ static Vector<float3> smart_uv_project_calculate_project_normals(
   Vector<const ThickFace *> project_thick_faces;
   Vector<float3> project_normal_array;
 
-  const char *env = std::getenv("BLENDER_VRCHAT_OPT_UV_SMART_PROJECT_FAST");
-  const bool use_fast = !(env && std::strcmp(env, "0") == 0);
-  Array<float> max_dot(use_fast ? thick_faces_len : 0, -1.0f);
+  Array<float> max_dot(thick_faces_len, -1.0f);
   Vector<int> active_faces;
-  if (use_fast) {
-    active_faces.reserve(thick_faces_len);
-    for (int f_index = thick_faces_len - 1; f_index >= 0; f_index--) {
-      active_faces.append(f_index);
-    }
+  active_faces.reserve(thick_faces_len);
+  for (int f_index = thick_faces_len - 1; f_index >= 0; f_index--) {
+    active_faces.append(f_index);
   }
 
   BM_mesh_elem_hflag_disable_all(bm, BM_FACE, BM_ELEM_TAG, false);
 
   while (true) {
-    const int candidate_count = use_fast ? active_faces.size() : thick_faces_len;
+    const int candidate_count = active_faces.size();
     int untagged_count = 0;
     for (int i = 0; i < candidate_count; i++) {
-      const int f_index = use_fast ? active_faces[i] : candidate_count - 1 - i;
+      const int f_index = active_faces[i];
       if (BM_elem_flag_test(thick_faces[f_index].efa, BM_ELEM_TAG)) {
         continue;
       }
@@ -3195,13 +3190,11 @@ static Vector<float3> smart_uv_project_calculate_project_normals(
         project_thick_faces.append(&thick_faces[f_index]);
         BM_elem_flag_set(thick_faces[f_index].efa, BM_ELEM_TAG, true);
       }
-      else if (use_fast) {
+      else {
         active_faces[untagged_count++] = f_index;
       }
     }
-    if (use_fast) {
-      active_faces.resize(untagged_count);
-    }
+    active_faces.resize(untagged_count);
 
     float average_normal[3] = {0.0f, 0.0f, 0.0f};
 
@@ -3235,30 +3228,20 @@ static Vector<float3> smart_uv_project_calculate_project_normals(
     float angle_best = 1.0f;
     uint angle_best_index = 0;
 
-    const int remaining_count = use_fast ? active_faces.size() : thick_faces_len;
+    const int remaining_count = active_faces.size();
     for (int i = 0; i < remaining_count; i++) {
-      const int f_index = use_fast ? active_faces[i] : remaining_count - 1 - i;
+      const int f_index = active_faces[i];
       if (BM_elem_flag_test(thick_faces[f_index].efa, BM_ELEM_TAG)) {
         continue;
       }
 
-      float angle_test = -1.0f;
       const float *face_normal = thick_faces[f_index].efa->no;
-      if (use_fast) {
-        if (appended_normal) {
-          max_dot[f_index] = max_ff(max_dot[f_index],
-                                    dot_v3v3(project_normal_array.last(), face_normal));
-        }
-        angle_test = max_dot[f_index];
+      if (appended_normal) {
+        max_dot[f_index] = max_ff(max_dot[f_index],
+                                  dot_v3v3(project_normal_array.last(), face_normal));
       }
-      else {
-        for (const float3 &normal : project_normal_array) {
-          angle_test = max_ff(angle_test, dot_v3v3(normal, face_normal));
-        }
-      }
-
-      if (angle_test < angle_best) {
-        angle_best = angle_test;
+      if (max_dot[f_index] < angle_best) {
+        angle_best = max_dot[f_index];
         angle_best_index = f_index;
       }
     }

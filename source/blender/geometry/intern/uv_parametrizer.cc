@@ -7,8 +7,8 @@
  */
 
 #include <bit>
-#include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <functional>
 #include <vector>
 
@@ -37,23 +37,6 @@
 #include "GEO_uv_pack.hh"
 
 #include "eigen_capi.h"
-
-/* Geometry does not inherit the private Eigen include directory of bf_intern_eigen. */
-#if __has_include(<Eigen/Sparse>)
-#  include <Eigen/Sparse>
-#  define UV_ABF_HAS_EIGEN
-#elif defined(_WIN32) && defined(_M_X64) && \
-    __has_include("../../../../lib/windows_x64/eigen/include/eigen3/Eigen/Sparse")
-#  include "../../../../lib/windows_x64/eigen/include/eigen3/Eigen/Sparse"
-#  define UV_ABF_HAS_EIGEN
-#elif defined(_WIN32) && defined(_M_ARM64) && \
-    __has_include("../../../../lib/windows_arm64/eigen/include/eigen3/Eigen/Sparse")
-#  include "../../../../lib/windows_arm64/eigen/include/eigen3/Eigen/Sparse"
-#  define UV_ABF_HAS_EIGEN
-#elif __has_include(<eigen3/Eigen/Sparse>)
-#  include <eigen3/Eigen/Sparse>
-#  define UV_ABF_HAS_EIGEN
-#endif
 
 /* Utils */
 
@@ -2586,113 +2569,14 @@ static void p_abf_adjust_alpha(PAbfSystem *sys,
   sys->alpha[id] = clamp_f(alpha, 0.0f, float(M_PI));
 }
 
-/* ABF has one RHS and no locked variables. Preserve the C API's triplet assembly
- * and SparseLU arithmetic while keeping the symbolic analysis local to the chart. */
-class PAbfSolver {
-  LinearSolver *legacy_ = nullptr;
-#ifdef UV_ABF_HAS_EIGEN
-  using Matrix = Eigen::SparseMatrix<double, Eigen::ColMajor>;
-  Eigen::SparseLU<Matrix> lu_;
-  std::vector<Eigen::Triplet<double>> triplets_;
-  Eigen::VectorXd rhs_;
-  Eigen::VectorXd solution_;
-  bool reuse_;
-  bool analyzed_ = false;
-#endif
-
- public:
-#ifdef UV_ABF_HAS_EIGEN
-  PAbfSolver()
-  {
-    static const bool use_symbolic_reuse = [] {
-      const char *value = std::getenv("BLENDER_VRCHAT_OPT_UV_ABF_SYMBOLIC_REUSE");
-      return value == nullptr || std::strcmp(value, "0") != 0;
-    }();
-    reuse_ = use_symbolic_reuse;
-  }
-#endif
-
-  ~PAbfSolver()
-  {
-    EIG_linear_solver_delete(legacy_);
-  }
-
-  void begin_iteration(const int size)
-  {
-#ifdef UV_ABF_HAS_EIGEN
-    if (reuse_) {
-      rhs_.setZero(size);
-      triplets_.clear();
-      return;
-    }
-#endif
-    EIG_linear_solver_delete(legacy_);
-    legacy_ = EIG_linear_solver_new(0, size, 1);
-  }
-
-  void add_rhs(const int row, const double value)
-  {
-#ifdef UV_ABF_HAS_EIGEN
-    if (reuse_) {
-      rhs_[row] += value;
-      return;
-    }
-#endif
-    EIG_linear_solver_right_hand_side_add(legacy_, 0, row, value);
-  }
-
-  void add_matrix(const int row, const int col, const double value)
-  {
-#ifdef UV_ABF_HAS_EIGEN
-    if (reuse_) {
-      triplets_.emplace_back(row, col, value);
-      return;
-    }
-#endif
-    EIG_linear_solver_matrix_add(legacy_, row, col, value);
-  }
-
-  bool solve()
-  {
-#ifdef UV_ABF_HAS_EIGEN
-    if (reuse_) {
-      Matrix matrix(rhs_.size(), rhs_.size());
-      matrix.setFromTriplets(triplets_.begin(), triplets_.end());
-      matrix.makeCompressed();
-      if (!analyzed_) {
-        lu_.analyzePattern(matrix);
-        analyzed_ = true;
-      }
-      lu_.factorize(matrix);
-      if (lu_.info() != Eigen::Success) {
-        return false;
-      }
-      solution_ = lu_.solve(rhs_);
-      return lu_.info() == Eigen::Success;
-    }
-#endif
-    return EIG_linear_solver_solve(legacy_);
-  }
-
-  double solution(const int row) const
-  {
-#ifdef UV_ABF_HAS_EIGEN
-    if (reuse_) {
-      return solution_[row];
-    }
-#endif
-    return EIG_linear_solver_variable_get(legacy_, 0, row);
-  }
-};
-
-static bool p_abf_matrix_invert(PAbfSystem *sys, PChart *chart, PAbfSolver &solver)
+static bool p_abf_matrix_invert(PAbfSystem *sys, PChart *chart, LinearSolver *context)
 {
   int ninterior = sys->ninterior;
   int nvar = 2 * ninterior;
-  solver.begin_iteration(nvar);
+  EIG_linear_solver_reset_matrix(context);
 
   for (int i = 0; i < nvar; i++) {
-    solver.add_rhs(i, sys->bInterior[i]);
+    EIG_linear_solver_right_hand_side_add(context, 0, i, sys->bInterior[i]);
   }
 
   for (PFace *f = chart->faces; f; f = f->nextlink) {
@@ -2745,8 +2629,9 @@ static bool p_abf_matrix_invert(PAbfSystem *sys, PChart *chart, PAbfSolver &solv
       sys->J2dt[e2->u.id][0] = j2[1][0] = p_abf_compute_sin_product(sys, v1, e2->u.id) * wi2;
       sys->J2dt[e3->u.id][0] = j2[2][0] = p_abf_compute_sin_product(sys, v1, e3->u.id) * wi3;
 
-      solver.add_rhs(v1->u.id, j2[0][0] * beta[0]);
-      solver.add_rhs(ninterior + v1->u.id, j2[1][0] * beta[1] + j2[2][0] * beta[2]);
+      EIG_linear_solver_right_hand_side_add(context, 0, v1->u.id, j2[0][0] * beta[0]);
+      EIG_linear_solver_right_hand_side_add(
+          context, 0, ninterior + v1->u.id, j2[1][0] * beta[1] + j2[2][0] * beta[2]);
 
       row1[0] = j2[0][0] * W[0][0];
       row2[0] = j2[0][0] * W[1][0];
@@ -2765,8 +2650,9 @@ static bool p_abf_matrix_invert(PAbfSystem *sys, PChart *chart, PAbfSolver &solv
       sys->J2dt[e2->u.id][1] = j2[1][1] = 1.0f * wi2;
       sys->J2dt[e3->u.id][1] = j2[2][1] = p_abf_compute_sin_product(sys, v2, e3->u.id) * wi3;
 
-      solver.add_rhs(v2->u.id, j2[1][1] * beta[1]);
-      solver.add_rhs(ninterior + v2->u.id, j2[0][1] * beta[0] + j2[2][1] * beta[2]);
+      EIG_linear_solver_right_hand_side_add(context, 0, v2->u.id, j2[1][1] * beta[1]);
+      EIG_linear_solver_right_hand_side_add(
+          context, 0, ninterior + v2->u.id, j2[0][1] * beta[0] + j2[2][1] * beta[2]);
 
       row1[1] = j2[1][1] * W[0][1];
       row2[1] = j2[1][1] * W[1][1];
@@ -2785,8 +2671,9 @@ static bool p_abf_matrix_invert(PAbfSystem *sys, PChart *chart, PAbfSolver &solv
       sys->J2dt[e2->u.id][2] = j2[1][2] = p_abf_compute_sin_product(sys, v3, e2->u.id) * wi2;
       sys->J2dt[e3->u.id][2] = j2[2][2] = 1.0f * wi3;
 
-      solver.add_rhs(v3->u.id, j2[2][2] * beta[2]);
-      solver.add_rhs(ninterior + v3->u.id, j2[0][2] * beta[0] + j2[1][2] * beta[1]);
+      EIG_linear_solver_right_hand_side_add(context, 0, v3->u.id, j2[2][2] * beta[2]);
+      EIG_linear_solver_right_hand_side_add(
+          context, 0, ninterior + v3->u.id, j2[0][2] * beta[0] + j2[1][2] * beta[1]);
 
       row1[2] = j2[2][2] * W[0][2];
       row2[2] = j2[2][2] * W[1][2];
@@ -2812,30 +2699,30 @@ static bool p_abf_matrix_invert(PAbfSystem *sys, PChart *chart, PAbfSolver &solv
         }
 
         if (i == 0) {
-          solver.add_matrix(r, c, j2[0][i] * row1[j]);
+          EIG_linear_solver_matrix_add(context, r, c, j2[0][i] * row1[j]);
         }
         else {
-          solver.add_matrix(r + ninterior, c, j2[0][i] * row1[j]);
+          EIG_linear_solver_matrix_add(context, r + ninterior, c, j2[0][i] * row1[j]);
         }
 
         if (i == 1) {
-          solver.add_matrix(r, c, j2[1][i] * row2[j]);
+          EIG_linear_solver_matrix_add(context, r, c, j2[1][i] * row2[j]);
         }
         else {
-          solver.add_matrix(r + ninterior, c, j2[1][i] * row2[j]);
+          EIG_linear_solver_matrix_add(context, r + ninterior, c, j2[1][i] * row2[j]);
         }
 
         if (i == 2) {
-          solver.add_matrix(r, c, j2[2][i] * row3[j]);
+          EIG_linear_solver_matrix_add(context, r, c, j2[2][i] * row3[j]);
         }
         else {
-          solver.add_matrix(r + ninterior, c, j2[2][i] * row3[j]);
+          EIG_linear_solver_matrix_add(context, r + ninterior, c, j2[2][i] * row3[j]);
         }
       }
     }
   }
 
-  bool success = solver.solve();
+  bool success = EIG_linear_solver_solve(context);
 
   if (success) {
     for (PFace *f = chart->faces; f; f = f->nextlink) {
@@ -2846,24 +2733,24 @@ static bool p_abf_matrix_invert(PAbfSystem *sys, PChart *chart, PAbfSolver &solv
       pre[0] = pre[1] = pre[2] = 0.0f;
 
       if (v1->flag & PVERT_INTERIOR) {
-        float x = solver.solution(v1->u.id);
-        float x2 = solver.solution(ninterior + v1->u.id);
+        float x = EIG_linear_solver_variable_get(context, 0, v1->u.id);
+        float x2 = EIG_linear_solver_variable_get(context, 0, ninterior + v1->u.id);
         pre[0] += sys->J2dt[e1->u.id][0] * x;
         pre[1] += sys->J2dt[e2->u.id][0] * x2;
         pre[2] += sys->J2dt[e3->u.id][0] * x2;
       }
 
       if (v2->flag & PVERT_INTERIOR) {
-        float x = solver.solution(v2->u.id);
-        float x2 = solver.solution(ninterior + v2->u.id);
+        float x = EIG_linear_solver_variable_get(context, 0, v2->u.id);
+        float x2 = EIG_linear_solver_variable_get(context, 0, ninterior + v2->u.id);
         pre[0] += sys->J2dt[e1->u.id][1] * x2;
         pre[1] += sys->J2dt[e2->u.id][1] * x;
         pre[2] += sys->J2dt[e3->u.id][1] * x2;
       }
 
       if (v3->flag & PVERT_INTERIOR) {
-        float x = solver.solution(v3->u.id);
-        float x2 = solver.solution(ninterior + v3->u.id);
+        float x = EIG_linear_solver_variable_get(context, 0, v3->u.id);
+        float x2 = EIG_linear_solver_variable_get(context, 0, ninterior + v3->u.id);
         pre[0] += sys->J2dt[e1->u.id][2] * x2;
         pre[1] += sys->J2dt[e2->u.id][2] * x2;
         pre[2] += sys->J2dt[e3->u.id][2] * x;
@@ -2880,8 +2767,8 @@ static bool p_abf_matrix_invert(PAbfSystem *sys, PChart *chart, PAbfSolver &solv
     }
 
     for (int i = 0; i < ninterior; i++) {
-      sys->lambdaPlanar[i] += float(solver.solution(i));
-      sys->lambdaLength[i] += float(solver.solution(ninterior + i));
+      sys->lambdaPlanar[i] += float(EIG_linear_solver_variable_get(context, 0, i));
+      sys->lambdaLength[i] += float(EIG_linear_solver_variable_get(context, 0, ninterior + i));
     }
   }
 
@@ -2966,7 +2853,8 @@ static bool p_chart_abf_solve(PChart *chart)
   if (sys.ninterior > 0) {
     p_abf_compute_sines(&sys);
 
-    PAbfSolver solver;
+    const std::unique_ptr<LinearSolver, decltype(&EIG_linear_solver_delete)> context(
+        EIG_linear_solver_new(0, 2 * sys.ninterior, 1), EIG_linear_solver_delete);
     /* iteration */
     // lastnorm = 1e10; /* UNUSED. */
 
@@ -2979,7 +2867,7 @@ static bool p_chart_abf_solve(PChart *chart)
         break;
       }
 
-      if (!p_abf_matrix_invert(&sys, chart, solver)) {
+      if (!p_abf_matrix_invert(&sys, chart, context.get())) {
         param_warning("ABF failed to invert matrix");
         p_abf_free_system(&sys);
         return false;
@@ -4237,11 +4125,7 @@ void uv_parametrizer_construct_end(ParamHandle *phandle,
 
 static int p_chart_worker_count(const ParamHandle &handle)
 {
-  static const bool use_parallel = [] {
-    const char *value = std::getenv("BLENDER_VRCHAT_OPT_UV_CHART_PARALLEL");
-    return value == nullptr || std::strcmp(value, "0") != 0;
-  }();
-  return use_parallel && handle.ncharts > 1 ? BLI_system_thread_count() : 1;
+  return handle.ncharts > 1 ? BLI_system_thread_count() : 1;
 }
 
 template<typename Function>

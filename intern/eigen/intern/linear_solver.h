@@ -26,6 +26,12 @@ LinearSolver *EIG_linear_least_squares_solver_new(int num_rows,
 
 void EIG_linear_solver_delete(LinearSolver *solver);
 
+/**
+ * Clear the matrix and right-hand sides of a square solver created with zero rows.
+ * Retain the symbolic factorization for reuse if the next matrix has the same sparsity pattern.
+ */
+void EIG_linear_solver_reset_matrix(LinearSolver *context);
+
 /* Variables (x). Any locking must be done before matrix construction. */
 
 void EIG_linear_solver_variable_set(LinearSolver *solver, int rhs, int index, double value);

@@ -7,7 +7,6 @@
  */
 
 #include <algorithm>
-#include <cstdlib>
 #include <cstring>
 
 #include "BLI_array.hh"
@@ -361,11 +360,6 @@ Mesh *MOD_solidify_nonmanifold_modifyMesh(ModifierData *md,
       const float merge_tolerance_sqr = smd->merge_tolerance * smd->merge_tolerance;
       uint *combined_verts = MEM_new_array_zeroed<uint>(verts_num, __func__);
 
-      static const bool use_collapse_adjacency = [] {
-        const char *value = std::getenv("BLENDER_VRCHAT_OPT_SOLIDIFY_COLLAPSE_ADJACENCY");
-        return value == nullptr || std::strcmp(value, "0") != 0;
-      }();
-
       /* Splice endpoint incidences in constant time when two components join.
        * Deleted and internal edges are filtered when testing a collapse. */
       struct IncidenceList {
@@ -375,9 +369,6 @@ Mesh *MOD_solidify_nonmanifold_modifyMesh(ModifierData *md,
       Array<IncidenceList> incidences;
       Array<int64_t> next_incidence;
       const auto mapped_vert = [&](uint vert) {
-        if (!use_collapse_adjacency) {
-          return vm[vert];
-        }
         while (vm[vert] != vert) {
           vm[vert] = vm[vm[vert]];
           vert = vm[vert];
@@ -402,7 +393,7 @@ Mesh *MOD_solidify_nonmanifold_modifyMesh(ModifierData *md,
 
           if (orig_edge_lengths[i] <= merge_tolerance_sqr) {
             /* Merge verts. But first check if that would create a higher face count. */
-            if (use_collapse_adjacency && incidences.is_empty()) {
+            if (incidences.is_empty()) {
               incidences.reinitialize(verts_num);
               next_incidence.reinitialize(int64_t(edges_num) * 2);
               for (uint k = 0; k < edges_num; k++) {
@@ -473,18 +464,11 @@ Mesh *MOD_solidify_nonmanifold_modifyMesh(ModifierData *md,
 
             /* Each face check independently vetoes the same proposed collapse. */
             bool can_merge = true;
-            if (use_collapse_adjacency) {
-              for (const uint vert : {v1, v2}) {
-                for (int64_t index = incidences[vert].first; index != -1 && can_merge;
-                     index = next_incidence[index])
-                {
-                  can_merge = edge_allows_merge(uint(index / 2));
-                }
-              }
-            }
-            else {
-              for (uint k = 0; k < edges_num && can_merge; k++) {
-                can_merge = edge_allows_merge(k);
+            for (const uint vert : {v1, v2}) {
+              for (int64_t index = incidences[vert].first; index != -1 && can_merge;
+                   index = next_incidence[index])
+              {
+                can_merge = edge_allows_merge(uint(index / 2));
               }
             }
 
@@ -499,26 +483,17 @@ Mesh *MOD_solidify_nonmanifold_modifyMesh(ModifierData *md,
                       (combined_verts[v2] + 1) /
                           float(combined_verts[v1] + combined_verts[v2] + 2));
             add_v3_v3(orig_mvert_co[v1], edgedir);
-            if (use_collapse_adjacency) {
-              vm[v2] = v1;
-              IncidenceList &keep = incidences[v1];
-              const IncidenceList &removed = incidences[v2];
-              if (removed.last != -1) {
-                if (keep.last != -1) {
-                  next_incidence[keep.last] = removed.first;
-                }
-                else {
-                  keep.first = removed.first;
-                }
-                keep.last = removed.last;
+            vm[v2] = v1;
+            IncidenceList &keep = incidences[v1];
+            const IncidenceList &removed = incidences[v2];
+            if (removed.last != -1) {
+              if (keep.last != -1) {
+                next_incidence[keep.last] = removed.first;
               }
-            }
-            else {
-              for (uint j = v2; j < verts_num; j++) {
-                if (vm[j] == v2) {
-                  vm[j] = v1;
-                }
+              else {
+                keep.first = removed.first;
               }
+              keep.last = removed.last;
             }
             vert_adj_edges_len[v1] += vert_adj_edges_len[v2];
             vert_adj_edges_len[v2] = 0;

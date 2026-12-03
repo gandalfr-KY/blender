@@ -7,7 +7,6 @@
  */
 
 #include <cctype>
-#include <cstdlib>
 #include <cstring>
 
 #include <array>
@@ -503,15 +502,11 @@ void BLI_uniquename(const ListBase *list,
     return;
   }
 
-  static const bool enabled = []() {
-    const char *env = std::getenv("BLENDER_VRCHAT_OPT_UNIQUENAME_LINEAR");
-    return !(env && std::strcmp(env, "0") == 0);
-  }();
   Set<StringRef> existing_names;
   bool first_check = true;
   BLI_uniquename_cb(
       [&](const StringRefNull name) {
-        if (enabled && !first_check) {
+        if (!first_check) {
           if (existing_names.is_empty()) {
             /* The first check found a collision, so this set will be nonempty. Use the
              * generated names verbatim, including any UTF-8 truncation. */

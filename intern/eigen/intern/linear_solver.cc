@@ -8,14 +8,13 @@
  * Sparse linear solver.
  */
 
-#include "linear_solver.h"
+#include "eigen_capi.h"
 
 #include <Eigen/Sparse>
 
 #include <algorithm>
 #include <cassert>
 #include <cmath>
-#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <limits>
@@ -95,6 +94,8 @@ struct LinearSolver {
   std::vector<EigenVectorX> x;
 
   EigenSparseLU *sparseLU;
+  std::vector<int> outer_indices;
+  std::vector<int> inner_indices;
   std::unique_ptr<EigenSparseLDLT> sparseLDLT;
 
   int num_variables;
@@ -121,6 +122,22 @@ LinearSolver *EIG_linear_least_squares_solver_new(int num_rows,
 void EIG_linear_solver_delete(LinearSolver *solver)
 {
   delete solver;
+}
+
+void EIG_linear_solver_reset_matrix(LinearSolver *solver)
+{
+  assert(!solver->least_squares && solver->num_rows == 0);
+  solver->M.setZero();
+  solver->Mtriplets.clear();
+  for (EigenVectorX &rhs : solver->b) {
+    rhs.setZero();
+  }
+  for (LinearSolver::Variable &variable : solver->variable) {
+    variable.a.clear();
+  }
+  solver->m = 0;
+  solver->n = 0;
+  solver->state = LinearSolver::STATE_VARIABLES_CONSTRUCT;
 }
 
 /* Variables */
@@ -273,8 +290,32 @@ void EIG_linear_solver_right_hand_side_add(LinearSolver *solver, int rhs, int in
 
 static bool linear_solver_factorize_lu(LinearSolver *solver, const EigenSparseMatrix &matrix)
 {
-  solver->sparseLU = new EigenSparseLU();
-  solver->sparseLU->compute(matrix);
+  if (!solver->sparseLU) {
+    solver->sparseLU = new EigenSparseLU();
+  }
+
+  if (solver->least_squares || solver->num_rows != 0) {
+    solver->sparseLU->compute(matrix);
+  }
+  else {
+    const int *outer = matrix.outerIndexPtr();
+    const int *inner = matrix.innerIndexPtr();
+    auto &outer_indices = solver->outer_indices;
+    auto &inner_indices = solver->inner_indices;
+    if (outer_indices.size() != size_t(matrix.outerSize() + 1) ||
+        inner_indices.size() != size_t(matrix.nonZeros()) ||
+        !std::equal(outer_indices.begin(), outer_indices.end(), outer) ||
+        !std::equal(inner_indices.begin(), inner_indices.end(), inner))
+    {
+      solver->sparseLU->analyzePattern(matrix);
+      outer_indices.assign(outer, outer + matrix.outerSize() + 1);
+      inner_indices.clear();
+      if (matrix.nonZeros() != 0) {
+        inner_indices.assign(inner, inner + matrix.nonZeros());
+      }
+    }
+    solver->sparseLU->factorize(matrix);
+  }
   return solver->sparseLU->info() == Eigen::Success;
 }
 
@@ -282,14 +323,6 @@ static bool linear_solver_factorize_ldlt(LinearSolver *solver)
 {
   /* LSCM is the only user of the least-squares constructor. Keep the general
    * solver used by ABF and other callers on LU. */
-  static const bool use_cholesky = [] {
-    const char *value = std::getenv("BLENDER_VRCHAT_OPT_UV_LSCM_CHOLESKY");
-    return value == nullptr || std::strcmp(value, "0") != 0;
-  }();
-  if (!use_cholesky) {
-    return false;
-  }
-
   auto ldlt = std::make_unique<EigenSparseLDLT>();
   ldlt->compute(solver->MtM);
   if (ldlt->info() != Eigen::Success) {

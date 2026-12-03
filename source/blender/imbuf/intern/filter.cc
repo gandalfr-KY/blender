@@ -7,7 +7,6 @@
  */
 
 #include <cmath>
-#include <cstdlib>
 #include <cstring>
 #include <type_traits>
 
@@ -302,11 +301,7 @@ static void filter_extend_masked_frontier(
 
 void IMB_filter_extend(ImBuf *ibuf, char *mask, int filter)
 {
-  static const bool use_frontier = [] {
-    const char *value = std::getenv("BLENDER_VRCHAT_OPT_BAKE_MARGIN_FRONTIER");
-    return value == nullptr || std::strcmp(value, "0") != 0;
-  }();
-  if (use_frontier && mask && filter > 0) {
+  if (mask && filter > 0) {
     if (float *pixels = ibuf->float_data_for_write()) {
       filter_extend_masked_frontier(pixels, mask, ibuf->x, ibuf->y, filter);
     }

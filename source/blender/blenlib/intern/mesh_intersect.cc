@@ -1068,15 +1068,6 @@ static inline mpq3 tti_interp(
   return a - alpha * ab;
 }
 
-static bool use_exact_plane_filter()
-{
-  static const bool enabled = [] {
-    const char *env = std::getenv("BLENDER_VRCHAT_OPT_BOOLEAN_EXACT_PLANE_FILTER");
-    return !(env && std::strcmp(env, "0") == 0);
-  }();
-  return enabled;
-}
-
 static int filter_tti_above(const Vert *a, const Vert *b, const Vert *c, const Vert *d)
 {
   const double3 abs_co = math::max(math::max(math::abs(a->co), math::abs(b->co)),
@@ -1106,16 +1097,13 @@ static inline int tti_above(const Vert *a,
                             const Vert *c,
                             const Vert *d,
                             const mpq3 &ad,
-                            const bool use_filter,
                             mpq3 &ba,
                             mpq3 &ca,
                             mpq3 &n,
                             mpq3 &dotbuf)
 {
-  if (use_filter) {
-    if (const int sign = filter_tti_above(a, b, c, d)) {
-      return sign;
-    }
+  if (const int sign = filter_tti_above(a, b, c, d)) {
+    return sign;
   }
   ba = b->co_exact;
   ba -= a->co_exact;
@@ -1157,7 +1145,6 @@ static ITT_value itt_canon2(const Vert *vp1,
   const mpq3 &p2 = vp2->co_exact;
   const mpq3 &q2 = vq2->co_exact;
   const mpq3 &r2 = vr2->co_exact;
-  const bool use_filter = use_exact_plane_filter();
   constexpr int dbg_level = 0;
   if (dbg_level > 0) {
     std::cout << "\ntri_tri_intersect_canon:\n";
@@ -1180,11 +1167,11 @@ static ITT_value itt_canon2(const Vert *vp1,
   mpq3 buf[4];
   bool no_overlap = false;
   /* Top test in classification tree. */
-  if (tti_above(vp1, vq1, vr2, vp2, p1p2, use_filter, buf[0], buf[1], buf[2], buf[3]) > 0) {
+  if (tti_above(vp1, vq1, vr2, vp2, p1p2, buf[0], buf[1], buf[2], buf[3]) > 0) {
     /* Middle right test in classification tree. */
-    if (tti_above(vp1, vr1, vr2, vp2, p1p2, use_filter, buf[0], buf[1], buf[2], buf[3]) <= 0) {
+    if (tti_above(vp1, vr1, vr2, vp2, p1p2, buf[0], buf[1], buf[2], buf[3]) <= 0) {
       /* Bottom right test in classification tree. */
-      if (tti_above(vp1, vr1, vq2, vp2, p1p2, use_filter, buf[0], buf[1], buf[2], buf[3]) > 0) {
+      if (tti_above(vp1, vr1, vq2, vp2, p1p2, buf[0], buf[1], buf[2], buf[3]) > 0) {
         /* Overlap is [k [i l] j]. */
         if (dbg_level > 0) {
           std::cout << "overlap [k [i l] j]\n";
@@ -1213,7 +1200,7 @@ static ITT_value itt_canon2(const Vert *vp1,
   }
   else {
     /* Middle left test in classification tree. */
-    if (tti_above(vp1, vq1, vq2, vp2, p1p2, use_filter, buf[0], buf[1], buf[2], buf[3]) < 0) {
+    if (tti_above(vp1, vq1, vq2, vp2, p1p2, buf[0], buf[1], buf[2], buf[3]) < 0) {
       /* No overlap: [i j] [k l]. */
       if (dbg_level > 0) {
         std::cout << "no overlap: [i j] [k l]\n";
@@ -1222,7 +1209,7 @@ static ITT_value itt_canon2(const Vert *vp1,
     }
     else {
       /* Bottom left test in classification tree. */
-      if (tti_above(vp1, vr1, vq2, vp2, p1p2, use_filter, buf[0], buf[1], buf[2], buf[3]) >= 0) {
+      if (tti_above(vp1, vr1, vq2, vp2, p1p2, buf[0], buf[1], buf[2], buf[3]) >= 0) {
         /* Overlap is [k [i j] l]. */
         if (dbg_level > 0) {
           std::cout << "overlap [k [i j] l]\n";
@@ -2479,37 +2466,30 @@ static void calc_overlap_itts(Map<std::pair<int, int>, ITT_value> &itt_map,
     }
   }
   Array<bool> needs_plane(tm.face_size(), false);
-  if (use_exact_plane_filter()) {
-    Array<bool> rejected(data.intersect_pairs.size());
-    auto same_side = [](const Face &points, const Face &plane) {
-      const int first = filter_tti_above(plane[0], plane[1], plane[2], points[0]);
-      return first != 0 && first == filter_tti_above(plane[0], plane[1], plane[2], points[1]) &&
-             first == filter_tti_above(plane[0], plane[1], plane[2], points[2]);
-    };
-    threading::parallel_for(rejected.index_range(), 1024, [&](const IndexRange range) {
-      for (const int i : range) {
-        const auto [a, b] = data.intersect_pairs[i];
-        rejected[i] = same_side(*tm.face(a), *tm.face(b)) || same_side(*tm.face(b), *tm.face(a));
-      }
-    });
-    int surviving = 0;
-    for (const int i : rejected.index_range()) {
-      const auto pair = data.intersect_pairs[i];
-      if (rejected[i]) {
-        itt_map.add_overwrite(pair, ITT_value(INONE));
-      }
-      else {
-        needs_plane[pair.first] = needs_plane[pair.second] = true;
-        data.intersect_pairs[surviving++] = pair;
-      }
+  Array<bool> rejected(data.intersect_pairs.size());
+  auto same_side = [](const Face &points, const Face &plane) {
+    const int first = filter_tti_above(plane[0], plane[1], plane[2], points[0]);
+    return first != 0 && first == filter_tti_above(plane[0], plane[1], plane[2], points[1]) &&
+           first == filter_tti_above(plane[0], plane[1], plane[2], points[2]);
+  };
+  threading::parallel_for(rejected.index_range(), 1024, [&](const IndexRange range) {
+    for (const int i : range) {
+      const auto [a, b] = data.intersect_pairs[i];
+      rejected[i] = same_side(*tm.face(a), *tm.face(b)) || same_side(*tm.face(b), *tm.face(a));
     }
-    data.intersect_pairs.resize(surviving);
-  }
-  else {
-    for (const auto &[a, b] : data.intersect_pairs) {
-      needs_plane[a] = needs_plane[b] = true;
+  });
+  int surviving = 0;
+  for (const int i : rejected.index_range()) {
+    const auto pair = data.intersect_pairs[i];
+    if (rejected[i]) {
+      itt_map.add_overwrite(pair, ITT_value(INONE));
+    }
+    else {
+      needs_plane[pair.first] = needs_plane[pair.second] = true;
+      data.intersect_pairs[surviving++] = pair;
     }
   }
+  data.intersect_pairs.resize(surviving);
   threading::parallel_for(tm.face_index_range(), 1024, [&](const IndexRange range) {
     for (const int t : range) {
       if (needs_plane[t]) {
@@ -2576,7 +2556,6 @@ static void calc_subdivided_non_cluster_tris(Array<IMesh> &r_tri_subdivided,
   }
   int overlap_tri_range_num = overlap_tri_range.size();
   Array<CDT_data> cd_data(overlap_tri_range_num);
-  const bool use_filter = use_exact_plane_filter();
   int grain_size = 64;
   threading::parallel_for(overlap_tri_range.index_range(), grain_size, [&](IndexRange range) {
     for (int otr_index : range) {
@@ -2588,13 +2567,8 @@ static void calc_subdivided_non_cluster_tris(Array<IMesh> &r_tri_subdivided,
       }
       constexpr int inline_capacity = 100;
       Vector<ITT_value, inline_capacity> itts;
-      if (use_filter) {
-        /* A fully rejected overlap range may have no exact plane for CDT. */
-        itts.reserve(otr.len);
-      }
-      else {
-        itts.resize(otr.len);
-      }
+      /* A fully rejected overlap range may have no exact plane for CDT. */
+      itts.reserve(otr.len);
       for (int j = otr.overlap_start; j < otr.overlap_start + otr.len; ++j) {
         int t_other = overlap[j].indexB;
         std::pair<int, int> key = canon_int_pair(t, t_other);

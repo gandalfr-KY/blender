@@ -9,8 +9,6 @@
 
 #include <algorithm>
 #include <cassert>
-#include <cstdlib>
-#include <cstring>
 #include <unordered_map>
 
 #ifdef WITH_TBB
@@ -24,15 +22,6 @@
 namespace mikk {
 
 static constexpr uint UNSET_ENTRY = 0xffffffffu;
-
-inline bool use_welded_edge_pairing()
-{
-  static const bool enabled = [] {
-    const char *value = std::getenv("BLENDER_VRCHAT_OPT_MIKKTSPACE_EDGE_PAIRING");
-    return value == nullptr || std::strcmp(value, "0") != 0;
-  }();
-  return enabled;
-}
 
 template<typename Mesh> class Mikktspace {
   struct Triangle {
@@ -605,63 +594,6 @@ template<typename Mesh> class Mikktspace {
   /////////////////////////////////////////////////////////////////////////////////////////////
   /////////////////////////////////////////// Edges ///////////////////////////////////////////
 
-  struct NeighborShard {
-    struct Entry {
-      Entry(uint32_t key_, uint data_) : key(key_), data(data_) {}
-      uint key, data;
-    };
-    std::vector<Entry> entries;
-
-    NeighborShard(size_t capacity)
-    {
-      entries.reserve(capacity);
-    }
-
-    void buildNeighbors(Mikktspace<Mesh> *mikk)
-    {
-      /* Entries are added by iterating over t, so by using a stable sort,
-       * we don't have to compare based on t as well. */
-      {
-        std::vector<Entry> tempEntries(entries.size(), {0, 0});
-        radixsort(entries, tempEntries, [](const Entry &e) { return e.key; });
-      }
-
-      for (uint i = 0; i < entries.size(); i++) {
-        const Entry &a = entries[i];
-        uint tA, iA;
-        unpack_index(tA, iA, a.data);
-        Mikktspace<Mesh>::Triangle &triA = mikk->triangles[tA];
-
-        if (triA.neighbor[iA] != UNSET_ENTRY) {
-          continue;
-        }
-
-        uint i0A = triA.vertices[iA], i1A = triA.vertices[(iA != 2) ? (iA + 1) : 0];
-        for (uint j = i + 1; j < entries.size(); j++) {
-          const Entry &b = entries[j];
-          uint tB, iB;
-          unpack_index(tB, iB, b.data);
-          Mikktspace<Mesh>::Triangle &triB = mikk->triangles[tB];
-
-          if (b.key != a.key) {
-            break;
-          }
-
-          if (triB.neighbor[iB] != UNSET_ENTRY) {
-            continue;
-          }
-
-          uint i1B = triB.vertices[iB], i0B = triB.vertices[(iB != 2) ? (iB + 1) : 0];
-          if (i0A == i0B && i1A == i1B) {
-            triA.neighbor[iA] = tB;
-            triB.neighbor[iB] = tA;
-            break;
-          }
-        }
-      }
-    }
-  };
-
   struct WeldedEdge {
     uint64_t key;
     uint data;
@@ -787,30 +719,7 @@ template<typename Mesh> class Mikktspace {
       hashShift -= 1;
     }
 
-    if (use_welded_edge_pairing()) {
-      buildWeldedEdgeNeighbors(nrShards, hashShift);
-      return;
-    }
-
-    /* Reserve 25% extra to account for variation due to hashing. */
-    size_t reserveSize = size_t(double(3 * nrTriangles) * 1.25 / nrShards);
-    std::vector<NeighborShard> shards(nrShards, {reserveSize});
-
-    for (uint t = 0; t < nrTriangles; t++) {
-      Triangle &triangle = triangles[t];
-      for (uint i = 0; i < 3; i++) {
-        const uint i0 = triangle.vertices[i];
-        const uint i1 = triangle.vertices[(i != 2) ? (i + 1) : 0];
-        const uint high = std::max(i0, i1), low = std::min(i0, i1);
-        const uint hash = hash_uint3(high, low, 0);
-        /* TODO: Reusing the hash here means less hash space inside each shard.
-         * Computing a second hash with a different seed it probably not worth it? */
-        const uint shard = isParallel ? (hash >> hashShift) : 0;
-        shards[shard].entries.emplace_back(hash, pack_index(t, i));
-      }
-    }
-
-    runParallel(0u, nrShards, [&](uint s) { shards[s].buildNeighbors(this); });
+    buildWeldedEdgeNeighbors(nrShards, hashShift);
   }
 
   ///////////////////////////////////////////////////////////////////////////////////////////////////

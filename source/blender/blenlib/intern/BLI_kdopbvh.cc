@@ -24,7 +24,6 @@
  */
 
 #include <algorithm>
-#include <cstdlib>
 
 #include "MEM_guardedalloc.h"
 
@@ -997,11 +996,7 @@ static void bvhtree_pack_node(const BVHTree *tree, const BVHNode *node, int slot
 
 static void bvhtree_build_packed(BVHTree *tree)
 {
-  static const bool enabled = [] {
-    const char *env = std::getenv("BLENDER_VRCHAT_OPT_BVH_PACKED_TRAVERSAL");
-    return env == nullptr || strcmp(env, "0") != 0;
-  }();
-  if (!enabled || tree->leaf_num <= 1 || tree->start_axis != 0 || tree->stop_axis != 3 ||
+  if (tree->leaf_num <= 1 || tree->start_axis != 0 || tree->stop_axis != 3 ||
       tree->tree_type > 8)
   {
     return;
