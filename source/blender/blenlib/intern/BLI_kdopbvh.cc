@@ -24,6 +24,7 @@
  */
 
 #include <algorithm>
+#include <cstdlib>
 
 #include "MEM_guardedalloc.h"
 
@@ -76,12 +77,36 @@ struct BVHNode {
   char main_axis; /* Axis used to split this node */
 };
 
-/* keep under 26 bytes for speed purposes */
+struct BVHPackedNode {
+  float bv[6];
+  union {
+    int first_child;
+    int index; /* Leaf primitive index. */
+  };
+  char node_num;
+  char main_axis;
+};
+
+struct BVHPackedTraversal {
+  BVHPackedNode *nodes;
+  int *slots; /* Maps original node offsets to packed offsets for refits. */
+};
+
+static const BVHNode *bvh_child(const BVHNode *node, int i, const BVHPackedNode * /*nodes*/)
+{
+  return node->children[i];
+}
+
+static const BVHPackedNode *bvh_child(const BVHPackedNode *node, int i, const BVHPackedNode *nodes)
+{
+  return nodes + node->first_child + i;
+}
+
 struct BVHTree {
   BVHNode **nodes;
   BVHNode *nodearray;  /* Pre-allocate branch nodes. */
   BVHNode **nodechild; /* Pre-allocate children for nodes. */
-  float *nodebv;       /* Pre-allocate bounding-volumes for nodes. */
+  BVHPackedTraversal *packed;
   float epsilon;       /* Epsilon is used for inflation of the K-DOP. */
   int leaf_num;        /* Leafs. */
   int branch_num;
@@ -489,11 +514,11 @@ static void bvhtree_info(BVHTree *tree)
          tree->leaf_num);
   printf("Memory per node = %ubytes\n",
          uint(sizeof(BVHNode) + sizeof(BVHNode *) * tree->tree_type + sizeof(float) * tree->axis));
-  printf("BV memory = %ubytes\n", uint(MEM_allocN_len(tree->nodebv)));
+  printf("BV memory = %ubytes\n", uint(MEM_allocN_len(tree->nodearray[0].bv)));
 
   printf("Total memory = %ubytes\n",
          uint(sizeof(BVHTree) + MEM_allocN_len(tree->nodes) + MEM_allocN_len(tree->nodearray) +
-              MEM_allocN_len(tree->nodechild) + MEM_allocN_len(tree->nodebv)));
+              MEM_allocN_len(tree->nodechild) + MEM_allocN_len(tree->nodearray[0].bv)));
 
   bvhtree_print_tree(tree, tree->nodes[tree->leaf_num], 0);
 }
@@ -905,17 +930,21 @@ BVHTree *BLI_bvhtree_new(int maxsize, float epsilon, char tree_type, char axis)
     numnodes = maxsize + implicit_needed_branches(tree_type, maxsize) + tree_type;
 
     tree->nodes = MEM_new_array_zeroed<BVHNode *>(size_t(numnodes), "BVHNodes");
-    tree->nodebv = MEM_new_array_zeroed<float>(axis * size_t(numnodes), "BVHNodeBV");
     tree->nodechild = MEM_new_array_zeroed<BVHNode *>(tree_type * size_t(numnodes), "BVHNodeBV");
     tree->nodearray = MEM_new_array_zeroed<BVHNode>(size_t(numnodes), "BVHNodeArray");
 
-    if (UNLIKELY((!tree->nodes) || (!tree->nodebv) || (!tree->nodechild) || (!tree->nodearray))) {
+    if (UNLIKELY(!tree->nodes || !tree->nodechild || !tree->nodearray)) {
       goto fail;
     }
 
-    /* link the dynamic bv and child links */
+    float *nodebv = MEM_new_array_zeroed<float>(axis * size_t(numnodes), "BVHNodeBV");
+    if (UNLIKELY(!nodebv)) {
+      goto fail;
+    }
+
+    /* The first node also holds the base pointer for the bounds allocation. */
     for (i = 0; i < numnodes; i++) {
-      tree->nodearray[i].bv = &tree->nodebv[i * axis];
+      tree->nodearray[i].bv = &nodebv[i * axis];
       tree->nodearray[i].children = &tree->nodechild[i * tree_type];
     }
   }
@@ -930,10 +959,70 @@ void BLI_bvhtree_free(BVHTree *tree)
 {
   if (tree) {
     MEM_SAFE_DELETE(tree->nodes);
-    MEM_SAFE_DELETE(tree->nodearray);
-    MEM_SAFE_DELETE(tree->nodebv);
+    if (tree->packed) {
+      MEM_delete(tree->packed->nodes);
+      MEM_delete(tree->packed->slots);
+      MEM_delete(tree->packed);
+    }
+    if (tree->nodearray) {
+      MEM_SAFE_DELETE(tree->nodearray[0].bv);
+      MEM_delete(tree->nodearray);
+    }
     MEM_SAFE_DELETE(tree->nodechild);
     MEM_delete(tree);
+  }
+}
+
+static void bvhtree_pack_node(const BVHTree *tree, const BVHNode *node, int slot, int &next_slot)
+{
+  BVHPackedTraversal &packed = *tree->packed;
+  packed.slots[node - tree->nodearray] = slot;
+
+  BVHPackedNode &dst = packed.nodes[slot];
+  memcpy(dst.bv, node->bv, sizeof(dst.bv));
+  dst.node_num = node->node_num;
+  dst.main_axis = node->main_axis;
+  if (node->node_num == 0) {
+    dst.index = node->index;
+    return;
+  }
+
+  /* Reserve the sibling span before packing descendants. */
+  dst.first_child = next_slot;
+  next_slot += node->node_num;
+  for (int i = 0; i < node->node_num; i++) {
+    bvhtree_pack_node(tree, node->children[i], dst.first_child + i, next_slot);
+  }
+}
+
+static void bvhtree_build_packed(BVHTree *tree)
+{
+  static const bool enabled = [] {
+    const char *env = std::getenv("BLENDER_VRCHAT_OPT_BVH_PACKED_TRAVERSAL");
+    return env == nullptr || strcmp(env, "0") != 0;
+  }();
+  if (!enabled || tree->leaf_num <= 1 || tree->start_axis != 0 || tree->stop_axis != 3 ||
+      tree->tree_type > 8)
+  {
+    return;
+  }
+
+  const int node_count = tree->leaf_num + tree->branch_num;
+  tree->packed = MEM_new<BVHPackedTraversal>(__func__);
+  tree->packed->nodes = MEM_new_array_uninitialized<BVHPackedNode>(node_count, "BVHPackedNodes");
+  tree->packed->slots = MEM_new_array_uninitialized<int>(node_count, "BVHPackedNodeSlots");
+
+  int next_slot = 1;
+  bvhtree_pack_node(tree, tree->nodes[tree->leaf_num], 0, next_slot);
+  BLI_assert(next_slot == node_count);
+}
+
+static void bvhtree_update_packed_bounds(const BVHTree *tree, const BVHNode *node)
+{
+  if (tree->packed) {
+    const int slot = tree->packed->slots[node - tree->nodearray];
+    BVHPackedNode &dst = tree->packed->nodes[slot];
+    memcpy(dst.bv, node->bv, sizeof(dst.bv));
   }
 }
 
@@ -955,6 +1044,8 @@ void BLI_bvhtree_balance(BVHTree *tree)
   for (int i = 0; i < tree->branch_num; i++) {
     tree->nodes[tree->leaf_num + i] = &tree->nodearray[tree->leaf_num + i];
   }
+
+  bvhtree_build_packed(tree);
 
 #ifdef USE_SKIP_LINKS
   build_skip_links(tree, tree->nodes[tree->leaf_num], nullptr, nullptr);
@@ -1018,6 +1109,7 @@ bool BLI_bvhtree_update_node(
   /* inflate the bv with some epsilon */
   bvhtree_node_inflate(tree, node, tree->epsilon);
 
+  bvhtree_update_packed_bounds(tree, node);
   return true;
 }
 
@@ -1032,6 +1124,7 @@ void BLI_bvhtree_update_tree(BVHTree *tree)
 
   for (; index >= root; index--) {
     node_join(tree, *index);
+    bvhtree_update_packed_bounds(tree, *index);
   }
 }
 int BLI_bvhtree_get_len(const BVHTree *tree)
@@ -1531,7 +1624,8 @@ int *BLI_bvhtree_intersect_plane(const BVHTree *tree, float plane[4], uint *r_in
 
 /* Determines the nearest point of the given node BV.
  * Returns the squared distance to that point. */
-static float calc_nearest_point_squared(const float proj[3], BVHNode *node, float nearest[3])
+template<typename Node>
+static float calc_nearest_point_squared(const float proj[3], const Node *node, float nearest[3])
 {
   int i;
   const float *bv = node->bv;
@@ -1548,7 +1642,10 @@ static float calc_nearest_point_squared(const float proj[3], BVHNode *node, floa
 }
 
 /* Depth first search method */
-static void dfs_find_nearest_dfs(BVHNearestData *data, BVHNode *node)
+template<typename Node>
+static void dfs_find_nearest_dfs(BVHNearestData *data,
+                                 const Node *node,
+                                 const BVHPackedNode *nodes = nullptr)
 {
   if (node->node_num == 0) {
     if (data->callback) {
@@ -1564,38 +1661,39 @@ static void dfs_find_nearest_dfs(BVHNearestData *data, BVHNode *node)
     int i;
     float nearest[3];
 
-    if (data->proj[node->main_axis] <= node->children[0]->bv[node->main_axis * 2 + 1]) {
+    if (data->proj[node->main_axis] <= bvh_child(node, 0, nodes)->bv[node->main_axis * 2 + 1]) {
 
       for (i = 0; i != node->node_num; i++) {
-        if (calc_nearest_point_squared(data->proj, node->children[i], nearest) >=
-            data->nearest.dist_sq)
-        {
+        const Node *child = bvh_child(node, i, nodes);
+        if (calc_nearest_point_squared(data->proj, child, nearest) >= data->nearest.dist_sq) {
           continue;
         }
-        dfs_find_nearest_dfs(data, node->children[i]);
+        dfs_find_nearest_dfs(data, child, nodes);
       }
     }
     else {
       for (i = node->node_num - 1; i >= 0; i--) {
-        if (calc_nearest_point_squared(data->proj, node->children[i], nearest) >=
-            data->nearest.dist_sq)
-        {
+        const Node *child = bvh_child(node, i, nodes);
+        if (calc_nearest_point_squared(data->proj, child, nearest) >= data->nearest.dist_sq) {
           continue;
         }
-        dfs_find_nearest_dfs(data, node->children[i]);
+        dfs_find_nearest_dfs(data, child, nodes);
       }
     }
   }
 }
 
-static void dfs_find_nearest_begin(BVHNearestData *data, BVHNode *node)
+template<typename Node>
+static void dfs_find_nearest_begin(BVHNearestData *data,
+                                   const Node *node,
+                                   const BVHPackedNode *nodes = nullptr)
 {
   float nearest[3], dist_sq;
   dist_sq = calc_nearest_point_squared(data->proj, node, nearest);
   if (dist_sq >= data->nearest.dist_sq) {
     return;
   }
-  dfs_find_nearest_dfs(data, node);
+  dfs_find_nearest_dfs(data, node, nodes);
 }
 
 /* Priority queue method */
@@ -1679,6 +1777,10 @@ int BLI_bvhtree_find_nearest_ex(const BVHTree *tree,
   if (root) {
     if (flag & BVH_NEAREST_OPTIMAL_ORDER) {
       heap_find_nearest_begin(&data, root);
+    }
+    else if (tree->packed) {
+      const BVHPackedNode *nodes = tree->packed->nodes;
+      dfs_find_nearest_begin(&data, nodes, nodes);
     }
     else {
       dfs_find_nearest_begin(&data, root);
@@ -1838,7 +1940,8 @@ static float ray_nearest_hit(const BVHRayCastData *data, const float bv[6])
  * [http://tog.acm.org/resources/RTNews/html/rtnv21n1.html#art9]
  *
  * TODO: this doesn't take data->ray.radius into consideration. */
-static float fast_ray_nearest_hit(const BVHRayCastData *data, const BVHNode *node)
+template<typename Node>
+static float fast_ray_nearest_hit(const BVHRayCastData *data, const Node *node)
 {
   const float *bv = node->bv;
 
@@ -1858,7 +1961,10 @@ static float fast_ray_nearest_hit(const BVHRayCastData *data, const BVHNode *nod
   return std::max({t1x, t1y, t1z});
 }
 
-static void dfs_raycast(BVHRayCastData *data, BVHNode *node)
+template<typename Node>
+static void dfs_raycast(BVHRayCastData *data,
+                        const Node *node,
+                        const BVHPackedNode *nodes = nullptr)
 {
   int i;
 
@@ -1885,12 +1991,12 @@ static void dfs_raycast(BVHRayCastData *data, BVHNode *node)
     /* pick loop direction to dive into the tree (based on ray direction and split axis) */
     if (data->ray_dot_axis[node->main_axis] > 0.0f) {
       for (i = 0; i != node->node_num; i++) {
-        dfs_raycast(data, node->children[i]);
+        dfs_raycast(data, bvh_child(node, i, nodes), nodes);
       }
     }
     else {
       for (i = node->node_num - 1; i >= 0; i--) {
-        dfs_raycast(data, node->children[i]);
+        dfs_raycast(data, bvh_child(node, i, nodes), nodes);
       }
     }
   }
@@ -2002,7 +2108,11 @@ int BLI_bvhtree_ray_cast_ex(const BVHTree *tree,
     data.hit.dist = BVH_RAYCAST_DIST_MAX;
   }
 
-  if (root) {
+  if (tree->packed) {
+    const BVHPackedNode *nodes = tree->packed->nodes;
+    dfs_raycast(&data, nodes, nodes);
+  }
+  else if (root) {
     dfs_raycast(&data, root);
     //      iterative_raycast(&data, root);
   }
@@ -2121,7 +2231,10 @@ struct RangeQueryData {
   void *userdata;
 };
 
-static void dfs_range_query(RangeQueryData *data, BVHNode *node)
+template<typename Node>
+static void dfs_range_query(RangeQueryData *data,
+                            const Node *node,
+                            const BVHPackedNode *nodes = nullptr)
 {
   if (node->node_num == 0) {
 #if 0 /*UNUSED*/
@@ -2136,16 +2249,17 @@ static void dfs_range_query(RangeQueryData *data, BVHNode *node)
   else {
     int i;
     for (i = 0; i != node->node_num; i++) {
+      const Node *child = bvh_child(node, i, nodes);
       float nearest[3];
-      float dist_sq = calc_nearest_point_squared(data->center, node->children[i], nearest);
+      float dist_sq = calc_nearest_point_squared(data->center, child, nearest);
       if (dist_sq < data->radius_sq) {
         /* Its a leaf.. call the callback */
-        if (node->children[i]->node_num == 0) {
+        if (child->node_num == 0) {
           data->hits++;
-          data->callback(data->userdata, node->children[i]->index, data->center, dist_sq);
+          data->callback(data->userdata, child->index, data->center, dist_sq);
         }
         else {
-          dfs_range_query(data, node->children[i]);
+          dfs_range_query(data, child, nodes);
         }
       }
     }
@@ -2169,7 +2283,14 @@ int BLI_bvhtree_range_query(const BVHTree *tree,
   data.callback = callback;
   data.userdata = userdata;
 
-  if (root != nullptr) {
+  if (tree->packed) {
+    const BVHPackedNode *nodes = tree->packed->nodes;
+    float nearest[3];
+    if (calc_nearest_point_squared(data.center, nodes, nearest) < data.radius_sq) {
+      dfs_range_query(&data, nodes, nodes);
+    }
+  }
+  else if (root != nullptr) {
     float nearest[3];
     float dist_sq = calc_nearest_point_squared(data.center, root, nearest);
     if (dist_sq < data.radius_sq) {
