@@ -9,8 +9,10 @@
 #include "GEO_uv_pack.hh"
 
 #include <array>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 
 #include "BKE_global.hh"
 
@@ -2494,6 +2496,90 @@ static bool overlap_aabb(const float2 &pivot_a,
   return true;
 }
 
+/* Leaves retain their insertion order even when a merge removes an island. */
+class IslandOverlapIndex {
+  struct Node {
+    float2 min = float2(0);
+    float2 max = float2(0);
+    bool occupied = false;
+
+    bool intersects(const Node &other) const
+    {
+      return !(max.x < other.min.x || max.y < other.min.y ||
+               other.max.x < min.x || other.max.y < min.y);
+    }
+  };
+
+  int64_t leaf_count_ = 1;
+  Vector<Node> nodes_;
+
+  int64_t find(const Node &query, int64_t before, int64_t node, int64_t start, int64_t size) const
+  {
+    if (start >= before || !nodes_[node].occupied || !nodes_[node].intersects(query)) {
+      return -1;
+    }
+    if (size == 1) {
+      return start;
+    }
+    const int64_t half = size / 2;
+    const int64_t right = find(query, before, 2 * node + 1, start + half, half);
+    return right >= 0 ? right : find(query, before, 2 * node, start, half);
+  }
+
+ public:
+  explicit IslandOverlapIndex(const int64_t size)
+  {
+    while (leaf_count_ < size) {
+      leaf_count_ *= 2;
+    }
+    if (size) {
+      nodes_.resize(2 * leaf_count_);
+    }
+  }
+
+  static Node bounds(const float2 &pivot, const float2 &half_diagonal)
+  {
+    Node result{pivot - half_diagonal, pivot + half_diagonal, true};
+    /* The original overlap test treats an unordered comparison as a possible overlap. */
+    for (int axis = 0; axis < 2; axis++) {
+      if (std::isnan(result.min[axis])) {
+        result.min[axis] = -std::numeric_limits<float>::infinity();
+      }
+      if (std::isnan(result.max[axis])) {
+        result.max[axis] = std::numeric_limits<float>::infinity();
+      }
+    }
+    return result;
+  }
+
+  void set(const int64_t index, const Node &bounds)
+  {
+    int64_t node = leaf_count_ + index;
+    nodes_[node] = bounds;
+    while (node > 1) {
+      node /= 2;
+      const Node &left = nodes_[2 * node];
+      const Node &right = nodes_[2 * node + 1];
+      if (left.occupied && right.occupied) {
+        nodes_[node] = {math::min(left.min, right.min), math::max(left.max, right.max), true};
+      }
+      else {
+        nodes_[node] = left.occupied ? left : right;
+      }
+    }
+  }
+
+  void remove(const int64_t index)
+  {
+    set(index, {});
+  }
+
+  int64_t find_before(const Node &query, const int64_t before) const
+  {
+    return find(query, before, 1, 0, leaf_count_);
+  }
+};
+
 class OverlapMerger {
  public:
   static bool overlap(PackIsland *a, PackIsland *b)
@@ -2547,29 +2633,57 @@ class OverlapMerger {
                                     const UVPackIsland_Params &params)
   {
 
-    /* Building the binary-tree of merges is complicated to do in a single pass if we proceed in
-     * the forward order. Instead we'll continuously update the tree as we descend, with
-     * `sub_islands` doing the work of our stack. See #merge_islands for details.
-     *
-     * Technically, performance is O(n^2). In practice, should be fast enough. */
-
-    Vector<PackIsland *> sub_islands; /* Pack these islands instead. */
-    Vector<PackIsland *> merge_trace; /* Trace merge information. */
+    static const bool use_overlap_index = [] {
+      const char *value = std::getenv("BLENDER_VRCHAT_OPT_UV_OVERLAP_INDEX");
+      return value == nullptr || std::strcmp(value, "0") != 0;
+    }();
+    const bool indexed = use_overlap_index && islands.size() >= 32;
+    IslandOverlapIndex index(indexed ? islands.size() : 0);
+    Vector<PackIsland *> sub_islands;
+    Vector<PackIsland *> merge_trace;
     for (const int64_t i : islands.index_range()) {
       PackIsland *island = islands[i];
       island->calculate_pivot_();
 
-      /* Loop backwards, building a binary tree of all merged islands as we descend. */
-      for (int64_t j = sub_islands.size() - 1; j >= 0; j--) {
+      /* Visit candidates in descending order. A merge can expose new candidates
+       * below the cursor when it expands the query bounds. */
+      int64_t before = sub_islands.size();
+      while (before > 0) {
+        const int64_t j = indexed ?
+                              index.find_before(
+                                  index.bounds(island->pivot_, island->half_diagonal_), before) :
+                              before - 1;
+        if (j < 0) {
+          break;
+        }
+        before = j;
         if (overlap(island, sub_islands[j])) {
           merge_trace.append(island);
           merge_trace.append(sub_islands[j]);
           island = merge_islands(island, sub_islands[j]);
           merge_trace.append(island);
-          sub_islands.remove(j);
+          if (indexed) {
+            index.remove(j);
+            sub_islands[j] = nullptr;
+          }
+          else {
+            sub_islands.remove(j);
+          }
         }
       }
+      if (indexed) {
+        index.set(i, index.bounds(island->pivot_, island->half_diagonal_));
+      }
       sub_islands.append(island);
+    }
+    if (indexed) {
+      int64_t remaining = 0;
+      for (PackIsland *island : sub_islands) {
+        if (island) {
+          sub_islands[remaining++] = island;
+        }
+      }
+      sub_islands.resize(remaining);
     }
 
     /* Recursively call pack_islands with `merge_overlap = false`. */
