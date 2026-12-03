@@ -189,6 +189,49 @@ int BLI_cpu_support_sse42()
   return 0;
 }
 
+bool BLI_cpu_support_avx2()
+{
+#if defined(_M_X64) || defined(_M_IX86) || defined(__x86_64__) || defined(__i386__)
+  static const bool supported = [] {
+    const auto cpuid = [](int (&result)[4], int leaf) {
+#  if defined(_MSC_VER)
+      __cpuidex(result, leaf, 0);
+#  else
+      asm("cpuid"
+          : "=a"(result[0]), "=b"(result[1]), "=c"(result[2]), "=d"(result[3])
+          : "a"(leaf), "c"(0));
+#  endif
+    };
+    int result[4];
+    cpuid(result, 0);
+    if (result[0] < 7) {
+      return false;
+    }
+    cpuid(result, 1);
+    constexpr int edx_features = (1 << 25) | (1 << 26);  // SSE, SSE2.
+    constexpr int ecx_features = (1 << 0) | (1 << 9) | (1 << 12) | (1 << 19) | (1 << 20) |
+                                 (1 << 27) | (1 << 28);
+    if ((result[3] & edx_features) != edx_features || (result[2] & ecx_features) != ecx_features) {
+      return false;
+    }
+#  if defined(_MSC_VER)
+    const auto xcr0 = _xgetbv(0);
+#  else
+    unsigned int xcr0, high;
+    asm("xgetbv" : "=a"(xcr0), "=d"(high) : "c"(0));
+#  endif
+    if ((xcr0 & 0x6) != 0x6) {
+      return false;
+    }
+    cpuid(result, 7);
+    return (result[1] & (1 << 5)) != 0;
+  }();
+  return supported;
+#else
+  return false;
+#endif
+}
+
 void BLI_hostname_get(char *buffer, size_t buffer_maxncpy)
 {
 #ifndef WIN32

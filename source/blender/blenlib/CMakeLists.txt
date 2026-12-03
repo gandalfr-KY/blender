@@ -26,6 +26,7 @@ set(SRC
   intern/BLI_heap.cc
   intern/BLI_heap_simple.cc
   intern/BLI_kdopbvh.cc
+  intern/BLI_kdopbvh_internal.hh
   intern/BLI_linklist.cc
   intern/BLI_linklist_lockfree.cc
   intern/BLI_memarena.cc
@@ -501,6 +502,19 @@ set_source_files_properties(
   intern/math_vector_inline.cc
   PROPERTIES HEADER_FILE_ONLY TRUE
 )
+
+list(APPEND SRC intern/math_bounds_simd.cc BLI_simd_vec.hh)
+
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+  set(AVX2_SRC intern/BLI_kdopbvh_avx2.cc intern/math_bounds_avx2.cc intern/math_matrix_avx2.cc)
+  if(MSVC)
+    set_source_files_properties(${AVX2_SRC} PROPERTIES COMPILE_FLAGS "/arch:AVX2 /fp:precise")
+  else()
+    set_source_files_properties(${AVX2_SRC} PROPERTIES COMPILE_FLAGS "-mavx2 -mfma -ffp-contract=off")
+  endif()
+  list(APPEND SRC ${AVX2_SRC})
+  add_definitions(-DWITH_BLI_AVX2)
+endif()
 
 blender_add_lib(bf_blenlib "${SRC}" "${INC}" "${INC_SYS}" "${LIB}")
 add_library(bf::blenlib ALIAS bf_blenlib)

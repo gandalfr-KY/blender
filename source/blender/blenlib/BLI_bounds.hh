@@ -14,6 +14,7 @@
 #include "BLI_index_mask.hh"
 #include "BLI_math_matrix.hh"
 #include "BLI_math_vector.hh"
+#include "BLI_simd_vec.hh"
 #include "BLI_span.hh"
 #include "BLI_task.hh"
 #include "BLI_virtual_array.hh"
@@ -85,6 +86,59 @@ template<typename T> [[nodiscard]] inline std::optional<Bounds<T>> min_max(const
       },
       [](const Bounds<T> &a, const Bounds<T> &b) { return merge(a, b); });
 }
+
+template<> [[nodiscard]] std::optional<Bounds<float3>> min_max(Span<float3> values);
+
+namespace detail {
+
+template<typename Vec>
+static Bounds<float3> min_max_vectors(Span<float3> values, Bounds<float3> result)
+{
+  constexpr int width = Vec::width;
+  const Vec inf = Vec::set1(std::numeric_limits<float>::infinity());
+  Vec mins[3] = {inf, inf, inf};
+  const Vec neg_inf = Vec::set1(-std::numeric_limits<float>::infinity());
+  Vec maxs[3] = {neg_inf, neg_inf, neg_inf};
+  static_assert(sizeof(float3) == 3 * sizeof(float));
+  Vec ordered = Vec::set1(-1.0f);
+  int64_t i = 0;
+  for (; i + width <= values.size(); i += width) {
+    float data[3 * width];
+    std::memcpy(data, values.data() + i, sizeof(data));
+    for (int block = 0; block < 3; block++) {
+      const Vec v = Vec::loadu(data + block * width);
+      ordered = Vec::set1(0.0f).blend(ordered, v.cmp_le(v));
+      mins[block] = v.min(mins[block]);
+      maxs[block] = v.max(maxs[block]);
+    }
+  }
+  if (ordered.movemask() != (1 << width) - 1 || std::isnan(result.min.x) ||
+      std::isnan(result.min.y) || std::isnan(result.min.z))
+  {
+    /* The scalar reduction is order-dependent when an input contains a NaN. */
+    i = 0;
+  }
+  if (i != 0) {
+    for (int block = 0; block < 3; block++) {
+      float lo[width], hi[width];
+      mins[block].storeu(lo);
+      maxs[block].storeu(hi);
+      for (int lane = 0; lane < width; lane++) {
+        const int axis = (block * width + lane) % 3;
+        result.min[axis] = std::min(result.min[axis], lo[lane]);
+        result.max[axis] = std::max(result.max[axis], hi[lane]);
+      }
+    }
+  }
+  for (const float3 &value : values.drop_front(i)) {
+    math::min_max(value, result.min, result.max);
+  }
+  return result;
+}
+
+Bounds<float3> min_max_avx2(Span<float3> values, const Bounds<float3> &init);
+
+}  // namespace detail
 
 template<typename T>
 [[nodiscard]] inline std::optional<Bounds<T>> min_max(const IndexMask &mask, const Span<T> values)
@@ -175,18 +229,21 @@ template<typename T> inline std::optional<T> max(const VArray<T> &values)
   if (const std::optional<T> value = values.get_if_single()) {
     return value;
   }
-  const VArraySpan<int> values_span = values;
-  return threading::parallel_reduce(
-      values_span.index_range(),
-      2048,
-      std::numeric_limits<T>::min(),
-      [&](const IndexRange range, int current_max) {
-        for (const int value : values_span.slice(range)) {
-          current_max = std::max(current_max, value);
-        }
-        return current_max;
-      },
-      [](const int a, const int b) { return std::max(a, b); });
+  T result = values[0];
+  devirtualize_varray(values, [&](const auto &array) {
+    result = threading::parallel_reduce(
+        IndexRange(values.size()).drop_front(1),
+        2048,
+        result,
+        [&](const IndexRange range, T current_max) {
+          for (const int64_t i : range) {
+            current_max = std::max(current_max, array[i]);
+          }
+          return current_max;
+        },
+        [](const T &a, const T &b) { return std::max(a, b); });
+  });
+  return result;
 }
 
 /**

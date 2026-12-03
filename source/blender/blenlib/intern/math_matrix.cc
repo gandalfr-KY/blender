@@ -7,6 +7,7 @@
  */
 
 #include "BLI_math_matrix.hh"
+#include "BLI_system.h"
 
 #include "BLI_math_rotation.hh"
 #include "BLI_simd.hh"
@@ -549,53 +550,47 @@ bool is_similarity_transform(const MatBase<T, 3, 3> &matrix, const T &epsilon = 
   return true;
 }
 
-void transform_normals(const float3x3 &transform, MutableSpan<float3> normals)
+static void transform_batch(Span<float3> src,
+                            const float3x3 &matrix,
+                            const float3 *translation,
+                            bool normalize_result,
+                            MutableSpan<float3> dst)
 {
-  if (math::is_equal(transform, float3x3::identity(), 1e-6f)) {
+#ifdef WITH_BLI_AVX2
+  if (!normalize_result && src.size() >= 32 && BLI_cpu_support_avx2()) {
+    detail::transform_batch_avx2(src, matrix, translation, normalize_result, dst);
     return;
   }
-  PRF_scope_with_name("math::transform_points", ProfileCategory::Default);
-  const float3x3 normal_transform = math::transpose(math::invert(transform));
-  if (is_similarity_transform(normal_transform)) {
-    const float3x3 normalized_transform = math::normalize(normal_transform);
-    threading::parallel_for(normals.index_range(), 1024, [&](const IndexRange range) {
-      for (float3 &normal : normals.slice(range)) {
-        normal = normalized_transform * normal;
-      }
-    });
-  }
-  else {
-    threading::parallel_for(normals.index_range(), 1024, [&](const IndexRange range) {
-      for (float3 &normal : normals.slice(range)) {
-        normal = math::normalize(normal_transform * normal);
-      }
-    });
+#endif
+  for (const int64_t i : src.index_range()) {
+    float3 point = matrix * src[i];
+    if (translation) {
+      point += *translation;
+    }
+    dst[i] = normalize_result ? math::normalize(point) : point;
   }
 }
 
 void transform_normals(Span<float3> src, const float3x3 &transform, MutableSpan<float3> dst)
 {
   if (math::is_equal(transform, float3x3::identity(), 1e-6f)) {
-    dst.copy_from(src);
+    if (src.data() != dst.data()) {
+      dst.copy_from(src);
+    }
     return;
   }
-  PRF_scope_with_name("math::transform_points", ProfileCategory::Default);
+  PRF_scope_with_name("math::transform_normals", ProfileCategory::Default);
   const float3x3 normal_transform = math::transpose(math::invert(transform));
-  if (is_similarity_transform(normal_transform)) {
-    const float3x3 normalized_transform = math::normalize(normal_transform);
-    threading::parallel_for(src.index_range(), 1024, [&](const IndexRange range) {
-      for (const int i : range) {
-        dst[i] = normalized_transform * src[i];
-      }
-    });
-  }
-  else {
-    threading::parallel_for(src.index_range(), 1024, [&](const IndexRange range) {
-      for (const int i : range) {
-        dst[i] = math::normalize(normal_transform * src[i]);
-      }
-    });
-  }
+  const bool similarity = is_similarity_transform(normal_transform);
+  const float3x3 matrix = similarity ? math::normalize(normal_transform) : normal_transform;
+  threading::parallel_for(src.index_range(), 1024, [&](const IndexRange range) {
+    transform_batch(src.slice(range), matrix, nullptr, !similarity, dst.slice(range));
+  });
+}
+
+void transform_normals(const float3x3 &transform, MutableSpan<float3> normals)
+{
+  transform_normals(normals, transform, normals);
 }
 
 static bool skip_transform(const float4x4 &transform)
@@ -608,9 +603,9 @@ static void transform_points_no_threading(const Span<float3> src,
                                           MutableSpan<float3> dst)
 {
   PRF_scope_with_name("math::transform_points", ProfileCategory::Default);
-  for (const int64_t i : src.index_range()) {
-    dst[i] = math::transform_point(transform, src[i]);
-  }
+  const float3x3 linear(transform.view<3, 3>());
+  const float3 translation = transform.location();
+  transform_batch(src, linear, &translation, false, dst);
 }
 
 void transform_points(const Span<float3> src,
@@ -635,10 +630,7 @@ void transform_points(const Span<float3> src,
 
 static void transform_points_no_threading(const float4x4 &transform, MutableSpan<float3> points)
 {
-  PRF_scope_with_name("math::transform_points", ProfileCategory::Default);
-  for (float3 &position : points) {
-    position = math::transform_point(transform, position);
-  }
+  transform_points_no_threading(points, transform, points);
 }
 
 void transform_points(const float4x4 &transform,

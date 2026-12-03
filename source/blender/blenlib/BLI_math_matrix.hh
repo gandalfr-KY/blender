@@ -12,6 +12,8 @@
 #include "BLI_math_matrix_types.hh"
 #include "BLI_math_rotation_types.hh"
 #include "BLI_math_vector.hh"
+#include "BLI_simd_vec.hh"
+#include "BLI_span.hh"
 #include "BLI_unroll.hh"
 
 namespace blender::math {
@@ -1821,5 +1823,58 @@ void transform_points(Span<float3> src,
                       const float4x4 &transform,
                       MutableSpan<float3> dst,
                       bool use_threading = true);
+
+namespace detail {
+
+template<typename Vec>
+static void transform_batch(Span<float3> src,
+                            const float3x3 &matrix,
+                            const float3 *translation,
+                            bool normalize_result,
+                            MutableSpan<float3> dst)
+{
+  constexpr int width = Vec::width;
+  int64_t i = 0;
+  for (; i + width <= src.size(); i += width) {
+    float lanes[3][width];
+    for (int lane = 0; lane < width; lane++) {
+      for (int axis = 0; axis < 3; axis++) {
+        lanes[axis][lane] = src[i + lane][axis];
+      }
+    }
+    const Vec x = Vec::loadu(lanes[0]);
+    const Vec y = Vec::loadu(lanes[1]);
+    const Vec z = Vec::loadu(lanes[2]);
+    for (int axis = 0; axis < 3; axis++) {
+      /* Match the scalar accumulation order and its intermediate rounding. */
+      Vec result = Vec::set1(0.0f).add(x.mul(Vec::set1(matrix[0][axis])));
+      result = result.add(y.mul(Vec::set1(matrix[1][axis])));
+      result = result.add(z.mul(Vec::set1(matrix[2][axis])));
+      if (translation) {
+        result = result.add(Vec::set1((*translation)[axis]));
+      }
+      result.storeu(lanes[axis]);
+    }
+    for (int lane = 0; lane < width; lane++) {
+      const float3 point(lanes[0][lane], lanes[1][lane], lanes[2][lane]);
+      dst[i + lane] = normalize_result ? math::normalize(point) : point;
+    }
+  }
+  for (; i < src.size(); i++) {
+    float3 point = matrix * src[i];
+    if (translation) {
+      point += *translation;
+    }
+    dst[i] = normalize_result ? math::normalize(point) : point;
+  }
+}
+
+void transform_batch_avx2(Span<float3> src,
+                          const float3x3 &matrix,
+                          const float3 *translation,
+                          bool normalize_result,
+                          MutableSpan<float3> dst);
+
+}  // namespace detail
 
 }  // namespace blender::math
