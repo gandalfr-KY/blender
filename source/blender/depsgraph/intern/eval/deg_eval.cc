@@ -8,6 +8,7 @@
  * Evaluation engine entry-points for Depsgraph Engine.
  */
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 
@@ -79,6 +80,7 @@ enum class EvaluationStage {
 
 struct DepsgraphEvalState {
   Depsgraph *graph;
+  Span<OperationNode *> operations;
   bool do_stats;
   EvaluationStage stage;
   bool need_update_pending_parents = true;
@@ -179,7 +181,7 @@ void calculate_pending_parents_if_needed(DepsgraphEvalState *state)
     return;
   }
 
-  for (OperationNode *node : state->graph->operations) {
+  for (OperationNode *node : state->operations) {
     calculate_pending_parents_for_node(state, node);
   }
 
@@ -324,7 +326,7 @@ void schedule_node(DepsgraphEvalState *state,
 void schedule_graph(DepsgraphEvalState *state,
                     const FunctionRef<void(OperationNode *node)> schedule_fn)
 {
-  for (OperationNode *node : state->graph->operations) {
+  for (OperationNode *node : state->operations) {
     schedule_node(state, node, false, schedule_fn);
   }
 }
@@ -449,6 +451,26 @@ void deg_evaluate_on_refresh(Depsgraph *graph)
   DepsgraphEvalState state;
   state.graph = graph;
   state.do_stats = graph->debug.do_time_debug();
+  state.operations = graph->operations;
+
+  Depsgraph::OperationNodes sparse_operations;
+  if (graph->sparse_pass && graph->sparse_update_supported()) {
+    /* An editor callback may tag more operations while flushing. */
+    for (OperationNode *node : graph->entry_tags) {
+      graph->sparse_pending_operations.add(node);
+    }
+    if (graph->sparse_pending_operations.size() <= graph->sparse_operation_limit()) {
+      for (OperationNode *node : graph->sparse_pending_operations) {
+        sparse_operations.append(node);
+      }
+      std::sort(sparse_operations.begin(),
+                sparse_operations.end(),
+                [](const OperationNode *a, const OperationNode *b) {
+                  return a->sparse_graph_order < b->sparse_graph_order;
+                });
+      state.operations = sparse_operations;
+    }
+  }
 
   /* Prepare all nodes for evaluation. */
   initialize_execution(&state, graph);
@@ -475,6 +497,8 @@ void deg_evaluate_on_refresh(Depsgraph *graph)
   evaluate_graph_threaded_stage(&state, task_pool, EvaluationStage::COPY_ON_EVAL);
 
   if (graph->has_animated_visibility || graph->need_update_nodes_visibility) {
+    /* Copy-on-eval may have requested a visibility update after the sparse pass began. */
+    state.operations = graph->operations;
     /* Update pending parents including only the ones which are affecting operations which are
      * affecting visibility. */
     state.need_update_pending_parents = true;
@@ -504,8 +528,30 @@ void deg_evaluate_on_refresh(Depsgraph *graph)
     deg_eval_stats_aggregate(graph);
   }
 
+  if (Depsgraph::sparse_update_enabled()) {
+    graph->sparse_pending_operations.clear();
+    auto keep_pending = [&](OperationNode *node) {
+      if ((node->flag & DEPSOP_FLAG_NEEDS_UPDATE) &&
+          graph->sparse_pending_operations.size() <= graph->sparse_operation_limit())
+      {
+        graph->sparse_pending_operations.add(node);
+      }
+    };
+    for (OperationNode *node : state.operations) {
+      node->scheduled = false;
+      keep_pending(node);
+    }
+    /* Include operations tagged by evaluation callbacks. */
+    for (OperationNode *node : graph->entry_tags) {
+      keep_pending(node);
+    }
+    graph->sparse_initialized = graph->sparse_pending_operations.size() <=
+                                graph->sparse_operation_limit();
+  }
+
   /* Clear any uncleared tags. */
   deg_graph_clear_tags(graph);
+  graph->sparse_pass = false;
   graph->is_evaluating = false;
 
 #ifdef WITH_PYTHON

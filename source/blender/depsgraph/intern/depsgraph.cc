@@ -13,6 +13,7 @@
 #include <cstring>
 #include <type_traits>
 
+#include "BLI_path_utils.hh"
 #include "BLI_utildefines.h"
 
 #include "BKE_global.hh"
@@ -235,8 +236,27 @@ void Depsgraph::add_entry_tag(OperationNode *node)
   entry_tags.add(node);
 }
 
+bool Depsgraph::sparse_update_enabled()
+{
+  static const bool enabled = [] {
+    const char *value = BLI_getenv("BLENDER_VRCHAT_OPT_DEG_SPARSE");
+    return value && STREQ(value, "1");
+  }();
+  return enabled;
+}
+
+bool Depsgraph::sparse_update_supported() const
+{
+  return sparse_initialized && !need_update_relations && !need_update_nodes_visibility &&
+         !has_animated_visibility && !debug.do_time_debug();
+}
+
 void Depsgraph::clear_all_nodes()
 {
+  sparse_initialized = false;
+  sparse_pass = false;
+  sparse_pending_operations.clear();
+  sparse_dirty_ids.clear();
   clear_id_nodes();
   delete time_source;
   time_source = nullptr;

@@ -68,20 +68,37 @@ using FlushQueue = std::deque<OperationNode *>;
 
 namespace {
 
-void flush_init_id_node_func(void *__restrict data_v,
-                             const int i,
-                             const TaskParallelTLS *__restrict /*tls*/)
+void flush_reset_id_node(IDNode *id_node)
 {
-  Depsgraph *graph = static_cast<Depsgraph *>(data_v);
-  IDNode *id_node = graph->id_nodes[i];
   id_node->custom_flags = ID_STATE_NONE;
   for (ComponentNode *comp_node : id_node->components.values()) {
     comp_node->custom_flags = COMPONENT_STATE_NONE;
   }
 }
 
+void flush_init_id_node_func(void *__restrict data_v,
+                             const int i,
+                             const TaskParallelTLS *__restrict /*tls*/)
+{
+  Depsgraph *graph = static_cast<Depsgraph *>(data_v);
+  flush_reset_id_node(graph->id_nodes[i]);
+}
+
 inline void flush_prepare(Depsgraph *graph)
 {
+  if (graph->sparse_pass) {
+    for (OperationNode *node : graph->sparse_pending_operations) {
+      node->scheduled = false;
+    }
+    for (OperationNode *node : graph->entry_tags) {
+      node->scheduled = false;
+    }
+    for (IDNode *id_node : graph->sparse_dirty_ids) {
+      flush_reset_id_node(id_node);
+    }
+    return;
+  }
+
   for (OperationNode *node : graph->operations) {
     node->scheduled = false;
   }
@@ -107,13 +124,20 @@ inline void flush_schedule_entrypoints(Depsgraph *graph, FlushQueue *queue)
   }
 }
 
-inline void flush_handle_id_node(IDNode *id_node)
+inline void flush_tag_operation(Depsgraph *graph, OperationNode *op_node)
 {
-  id_node->custom_flags = ID_STATE_MODIFIED;
+  op_node->flag |= DEPSOP_FLAG_NEEDS_UPDATE;
+  if (graph->sparse_pass) {
+    graph->sparse_pending_operations.add(op_node);
+    if (graph->sparse_pending_operations.size() > graph->sparse_operation_limit()) {
+      graph->sparse_pass = false;
+    }
+  }
 }
 
 /* TODO(sergey): We can reduce number of arguments here. */
-inline void flush_handle_component_node(IDNode *id_node,
+inline void flush_handle_component_node(Depsgraph *graph,
+                                        IDNode *id_node,
                                         ComponentNode *comp_node,
                                         FlushQueue *queue)
 {
@@ -139,7 +163,7 @@ inline void flush_handle_component_node(IDNode *id_node,
       if (is_geometry_component && op->opcode == OperationCode::VISIBILITY) {
         continue;
       }
-      op->flag |= DEPSOP_FLAG_NEEDS_UPDATE;
+      flush_tag_operation(graph, op);
     }
   }
   /* when some target changes bone, we might need to re-run the
@@ -200,9 +224,11 @@ inline OperationNode *flush_schedule_children(OperationNode *op_node, FlushQueue
 }
 
 /* NOTE: It will also accumulate flags from changed components. */
-void flush_editors_id_update(Depsgraph *graph, const DEGEditorUpdateContext *update_ctx)
+void flush_editors_id_update(Depsgraph *graph,
+                             const DEGEditorUpdateContext *update_ctx,
+                             Span<IDNode *> id_nodes)
 {
-  for (IDNode *id_node : graph->id_nodes) {
+  for (IDNode *id_node : id_nodes) {
     if (id_node->custom_flags != ID_STATE_MODIFIED) {
       continue;
     }
@@ -316,8 +342,21 @@ void deg_graph_flush_updates(Depsgraph *graph)
   if (graph->entry_tags.is_empty()) {
     return;
   }
-  /* Reset all flags, get ready for the flush. */
+  const bool sparse_enabled = Depsgraph::sparse_update_enabled();
+  graph->sparse_pass = sparse_enabled && graph->sparse_update_supported() &&
+                       graph->entry_tags.size() <= graph->sparse_operation_limit() &&
+                       graph->sparse_pending_operations.size() <= graph->sparse_operation_limit();
+  /* Reset scheduling and component state from the last pass. */
   flush_prepare(graph);
+  graph->sparse_dirty_ids.clear();
+  if (sparse_enabled && !graph->sparse_initialized) {
+    for (const int i : graph->operations.index_range()) {
+      graph->operations[i]->sparse_graph_order = i;
+    }
+    for (const int i : graph->id_nodes.index_range()) {
+      graph->id_nodes[i]->sparse_graph_order = i;
+    }
+  }
   /* Starting from the tagged "entry" nodes, flush outwards. */
   FlushQueue queue;
   flush_schedule_entrypoints(graph, &queue);
@@ -333,18 +372,31 @@ void deg_graph_flush_updates(Depsgraph *graph)
     queue.pop_front();
     while (op_node != nullptr) {
       /* Tag operation as required for update. */
-      op_node->flag |= DEPSOP_FLAG_NEEDS_UPDATE;
+      flush_tag_operation(graph, op_node);
       /* Inform corresponding ID and component nodes about the change. */
       ComponentNode *comp_node = op_node->owner;
       IDNode *id_node = comp_node->owner;
-      flush_handle_id_node(id_node);
-      flush_handle_component_node(id_node, comp_node, &queue);
+      if (id_node->custom_flags != ID_STATE_MODIFIED) {
+        id_node->custom_flags = ID_STATE_MODIFIED;
+        if (sparse_enabled) {
+          graph->sparse_dirty_ids.append(id_node);
+        }
+      }
+      flush_handle_component_node(graph, id_node, comp_node, &queue);
       /* Flush to nodes along links. */
       op_node = flush_schedule_children(op_node, &queue);
     }
   }
   /* Inform editors about all changes. */
-  flush_editors_id_update(graph, &update_ctx);
+  if (graph->sparse_pass) {
+    std::sort(graph->sparse_dirty_ids.begin(),
+              graph->sparse_dirty_ids.end(),
+              [](const IDNode *a, const IDNode *b) {
+                return a->sparse_graph_order < b->sparse_graph_order;
+              });
+  }
+  flush_editors_id_update(
+      graph, &update_ctx, graph->sparse_pass ? graph->sparse_dirty_ids : graph->id_nodes);
   /* Reset evaluation result tagged which is tagged for update to some state
    * which is obvious to catch. */
   invalidate_tagged_evaluated_data(graph);

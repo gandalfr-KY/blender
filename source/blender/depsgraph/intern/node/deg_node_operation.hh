@@ -293,6 +293,7 @@ struct OperationNode : public Node {
   /* How many inlinks are we still waiting on before we can be evaluated. */
   uint32_t num_links_pending;
   bool scheduled;
+  int sparse_graph_order = 0;
 
   /* Identifier for the operation being performed. */
   OperationCode opcode;

@@ -124,6 +124,7 @@ struct IDNode : public Node {
 
   /* Accumulated flag from operation. Is initialized and used during updates flush. */
   bool is_user_modified;
+  int sparse_graph_order = 0;
 
   /* Copy-on-Write component has been explicitly tagged for update. */
   bool is_cow_explicitly_tagged;

@@ -128,6 +128,19 @@ struct Depsgraph {
   /* Nodes which have been tagged as "directly modified". */
   Set<OperationNode *> entry_tags;
 
+  /** Incremental flush state. Pending operations may survive evaluation while invisible. */
+  Set<OperationNode *> sparse_pending_operations;
+  IDDepsNodes sparse_dirty_ids;
+  bool sparse_initialized = false;
+  bool sparse_pass = false;
+
+  bool sparse_update_supported() const;
+  int64_t sparse_operation_limit() const
+  {
+    return operations.size() / 4;
+  }
+  static bool sparse_update_enabled();
+
   /* Convenience Data ................... */
 
   /* XXX: should be collected after building (if actually needed?) */
