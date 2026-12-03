@@ -16,11 +16,15 @@
 #include "BLI_math_base.h"
 #include "BLI_math_vector.hh"
 #include "BLI_stack.hh"
+#include "BLI_task.hh"
 #include "BLI_vector.hh"
 
 #include "PRF_profile.hh"
 
 #include <algorithm>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
 
 namespace blender {
 
@@ -117,8 +121,21 @@ inline void kdtree_insert(KDTree<CoordT> *tree, int index, const CoordT &co)
 
 namespace detail {
 
+inline bool kdtree_fast_balance_enabled()
+{
+  static const bool enabled = []() {
+    const char *env = std::getenv("BLENDER_VRCHAT_OPT_KDTREE_FAST_BALANCE");
+    return !(env && std::strcmp(env, "0") == 0);
+  }();
+  return enabled;
+}
+
 template<typename CoordT>
-static uint kdtree_balance(KDTreeNode<CoordT> *nodes, uint nodes_len, uint axis, const uint ofs)
+static uint kdtree_balance(KDTreeNode<CoordT> *nodes,
+                           uint nodes_len,
+                           uint axis,
+                           const uint ofs,
+                           const bool use_threading)
 {
   KDTreeNode<CoordT> *node;
   typename KDTree<CoordT>::ValueType co;
@@ -171,11 +188,63 @@ static uint kdtree_balance(KDTreeNode<CoordT> *nodes, uint nodes_len, uint axis,
   node = &nodes[median];
   node->d = axis;
   axis = (axis + 1) % KDTree<CoordT>::DimsNum;
-  node->left = kdtree_balance(nodes, median, axis, ofs);
-  node->right = kdtree_balance(
-      nodes + median + 1, (nodes_len - (median + 1)), axis, (median + 1) + ofs);
+  threading::parallel_invoke(
+      use_threading && nodes_len >= 4096,
+      [&]() { node->left = kdtree_balance(nodes, median, axis, ofs, use_threading); },
+      [&]() {
+        node->right = kdtree_balance(
+            nodes + median + 1, nodes_len - median - 1, axis, ofs + median + 1, use_threading);
+      });
 
   return median + ofs;
+}
+
+template<typename CoordT>
+static bool kdtree_balance_fast(KDTreeNode<CoordT> *nodes,
+                               const uint nodes_len,
+                               const uint axis,
+                               const uint ofs)
+{
+  if (nodes_len <= 1) {
+    return true;
+  }
+
+  auto *end = nodes + nodes_len;
+  if (std::any_of(nodes, end, [axis](const auto &node) {
+        return std::isnan(axis_get(node.co, axis));
+      }))
+  {
+    return false;
+  }
+
+  const uint median = nodes_len / 2;
+  auto *node = nodes + median;
+  std::nth_element(nodes, node, end, [axis](const auto &a, const auto &b) {
+    return axis_get(a.co, axis) < axis_get(b.co, axis);
+  });
+
+  /* A tied split could change traversal order, including nearest-neighbor ties and
+   * the order of indices passed to duplicate callbacks. */
+  const auto split = axis_get(node->co, axis);
+  const auto matches_split = [axis, split](const auto &other) {
+    return axis_get(other.co, axis) == split;
+  };
+  if (std::any_of(nodes, node, matches_split) || std::any_of(node + 1, end, matches_split)) {
+    return false;
+  }
+
+  const uint next_axis = (axis + 1) % KDTree<CoordT>::DimsNum;
+  const uint right_len = nodes_len - median - 1;
+  const uint right_ofs = ofs + median + 1;
+  bool left_ok, right_ok;
+  threading::parallel_invoke(
+      nodes_len >= 4096,
+      [&]() { left_ok = kdtree_balance_fast(nodes, median, next_axis, ofs); },
+      [&]() { right_ok = kdtree_balance_fast(node + 1, right_len, next_axis, right_ofs); });
+  node->d = axis;
+  node->left = ofs + median / 2;
+  node->right = right_len ? right_ofs + right_len / 2 : kd_node_unset;
+  return left_ok && right_ok;
 }
 
 }  // namespace detail
@@ -183,6 +252,7 @@ static uint kdtree_balance(KDTreeNode<CoordT> *nodes, uint nodes_len, uint axis,
 template<typename CoordT> inline void kdtree_balance(KDTree<CoordT> *tree)
 {
   PRF_scope(ProfileCategory::Default);
+  const bool enabled = detail::kdtree_fast_balance_enabled();
   if (tree->root != detail::kd_node_root_is_init) {
     for (uint i = 0; i < tree->nodes_len; i++) {
       tree->nodes[i].left = detail::kd_node_unset;
@@ -190,7 +260,25 @@ template<typename CoordT> inline void kdtree_balance(KDTree<CoordT> *tree)
     }
   }
 
-  tree->root = detail::kdtree_balance<CoordT>(tree->nodes, tree->nodes_len, 0, 0);
+  bool balanced = false;
+  if (enabled && tree->nodes_len > 1) {
+    /* Keep the input order available for legacy tie handling. */
+    Array<KDTreeNode<CoordT>> nodes(tree->nodes_len);
+    std::copy_n(tree->nodes, tree->nodes_len, nodes.begin());
+    if (detail::kdtree_balance_fast(nodes.data(), tree->nodes_len, 0, 0)) {
+      for (const int64_t i : nodes.index_range()) {
+        if (nodes[i].left == detail::kd_node_unset) {
+          nodes[i].d = tree->nodes[i].d;
+        }
+      }
+      std::copy(nodes.begin(), nodes.end(), tree->nodes);
+      tree->root = tree->nodes_len / 2;
+      balanced = true;
+    }
+  }
+  if (!balanced) {
+    tree->root = detail::kdtree_balance<CoordT>(tree->nodes, tree->nodes_len, 0, 0, enabled);
+  }
 
 #ifndef NDEBUG
   tree->is_balanced = true;
