@@ -14,14 +14,19 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cmath>
 #include <cstdlib>
 #include <iostream>
+#include <limits>
+#include <memory>
 #include <vector>
 
 /* Eigen data structures */
 
 using EigenSparseMatrix = Eigen::SparseMatrix<double, Eigen::ColMajor>;
 using EigenSparseLU = Eigen::SparseLU<EigenSparseMatrix>;
+using EigenSparseLDLT =
+    Eigen::SimplicialLDLT<EigenSparseMatrix, Eigen::Lower, Eigen::AMDOrdering<int>>;
 using EigenVectorX = Eigen::VectorXd;
 using EigenTriplet = Eigen::Triplet<double>;
 
@@ -89,6 +94,7 @@ struct LinearSolver {
   std::vector<EigenVectorX> x;
 
   EigenSparseLU *sparseLU;
+  std::unique_ptr<EigenSparseLDLT> sparseLDLT;
 
   int num_variables;
   std::vector<Variable> variable;
@@ -264,6 +270,66 @@ void EIG_linear_solver_right_hand_side_add(LinearSolver *solver, int rhs, int in
 
 /* Solve */
 
+static bool linear_solver_factorize_lu(LinearSolver *solver, const EigenSparseMatrix &matrix)
+{
+  solver->sparseLU = new EigenSparseLU();
+  solver->sparseLU->compute(matrix);
+  return solver->sparseLU->info() == Eigen::Success;
+}
+
+static bool linear_solver_factorize_ldlt(LinearSolver *solver)
+{
+  /* LSCM is the only user of the least-squares constructor. Keep the general
+   * solver used by ABF and other callers on LU. */
+  static const bool use_cholesky = [] {
+    const char *value = std::getenv("BLENDER_VRCHAT_OPT_UV_LSCM_CHOLESKY");
+    return value && value[0] == '1' && value[1] == '\0';
+  }();
+  if (!use_cholesky) {
+    return false;
+  }
+
+  auto ldlt = std::make_unique<EigenSparseLDLT>();
+  ldlt->compute(solver->MtM);
+  if (ldlt->info() != Eigen::Success) {
+    return false;
+  }
+  const EigenVectorX &pivots = ldlt->vectorD();
+  const double epsilon = std::numeric_limits<double>::epsilon() * solver->n * pivots.maxCoeff();
+  if (!pivots.allFinite() || !(pivots.minCoeff() > std::max(0.0, epsilon))) {
+    return false;
+  }
+
+  solver->sparseLDLT = std::move(ldlt);
+  return true;
+}
+
+static bool linear_solver_solve_least_squares(LinearSolver *solver, const int rhs)
+{
+  const EigenVectorX Mtb = solver->M.transpose() * solver->b[rhs];
+  EigenVectorX &x = solver->x[rhs];
+  if (solver->sparseLDLT) {
+    x = solver->sparseLDLT->solve(Mtb);
+    if (solver->sparseLDLT->info() == Eigen::Success && x.allFinite()) {
+      const EigenVectorX residual = solver->MtM * x - Mtb;
+      const double rhs_norm = Mtb.stableNorm();
+      const double residual_norm = residual.stableNorm();
+      if (std::isfinite(rhs_norm) && residual_norm <= 1e-10 * rhs_norm) {
+        return true;
+      }
+    }
+
+    /* Discard the LDLT factors before allocating the LU workspace. Keep LU
+     * for subsequent solves of this chart during Live Unwrap. */
+    solver->sparseLDLT.reset();
+    if (!linear_solver_factorize_lu(solver, solver->MtM)) {
+      return false;
+    }
+  }
+  x = solver->sparseLU->solve(Mtb);
+  return solver->sparseLU->info() == Eigen::Success;
+}
+
 bool EIG_linear_solver_solve(LinearSolver *solver)
 {
   /* nothing to solve, perhaps all variables were locked */
@@ -290,14 +356,13 @@ bool EIG_linear_solver_solve(LinearSolver *solver)
     EigenSparseMatrix &M = (solver->least_squares) ? solver->MtM : solver->M;
     M.makeCompressed();
 
-    /* perform sparse LU factorization */
-    EigenSparseLU *sparseLU = new EigenSparseLU();
-    solver->sparseLU = sparseLU;
-
-    sparseLU->compute(M);
-    result = (sparseLU->info() == Eigen::Success);
+    result = (solver->least_squares && linear_solver_factorize_ldlt(solver)) ||
+             linear_solver_factorize_lu(solver, M);
 
     solver->state = LinearSolver::STATE_MATRIX_SOLVED;
+  }
+  else if (solver->sparseLU) {
+    result = solver->sparseLU->info() == Eigen::Success;
   }
 
   if (result) {
@@ -320,16 +385,16 @@ bool EIG_linear_solver_solve(LinearSolver *solver)
 
       /* solve */
       if (solver->least_squares) {
-        EigenVectorX Mtb = solver->M.transpose() * b;
-        solver->x[rhs] = solver->sparseLU->solve(Mtb);
+        if (!linear_solver_solve_least_squares(solver, rhs)) {
+          result = false;
+          break;
+        }
       }
       else {
-        EigenVectorX &b = solver->b[rhs];
         solver->x[rhs] = solver->sparseLU->solve(b);
-      }
-
-      if (solver->sparseLU->info() != Eigen::Success) {
-        result = false;
+        if (solver->sparseLU->info() != Eigen::Success) {
+          result = false;
+        }
       }
     }
 

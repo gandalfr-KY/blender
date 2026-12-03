@@ -6,6 +6,8 @@
  * \ingroup eduv
  */
 
+#include <bit>
+#include <cstdlib>
 #include <functional>
 #include <vector>
 
@@ -23,6 +25,8 @@
 #include "BLI_polyfill_2d.h"
 #include "BLI_polyfill_2d_beautify.h"
 #include "BLI_rand.h"
+#include "BLI_task.hh"
+#include "BLI_threads.h"
 #include "BLI_vector.hh"
 
 #ifdef WITH_UV_SLIM
@@ -635,7 +639,7 @@ static void p_chart_topological_sanity_check(PChart *chart)
 
 /* Loading / Flushing */
 
-static void p_vert_load_pin_select_uvs(ParamHandle *handle, PVert *v)
+static void p_vert_load_pin_select_uvs(const ParamHandle *handle, PVert *v)
 {
   PEdge *e;
   int nedges = 0, npins = 0;
@@ -3171,7 +3175,7 @@ static void p_chart_lscm_begin(PChart *chart, bool live, bool abf, const bool us
   chart->context = EIG_linear_least_squares_solver_new(2 * chart->nfaces, 2 * chart->nverts, 1);
 }
 
-static bool p_chart_lscm_solve(ParamHandle *handle, PChart *chart)
+static bool p_chart_lscm_solve(const ParamHandle *handle, PChart *chart)
 {
   LinearSolver *context = chart->context;
 
@@ -4117,6 +4121,49 @@ void uv_parametrizer_construct_end(ParamHandle *phandle,
   phandle->state = PHANDLE_STATE_CONSTRUCTED;
 }
 
+static int p_chart_worker_count(const ParamHandle &handle)
+{
+  static const bool use_parallel = [] {
+    const char *value = std::getenv("BLENDER_VRCHAT_OPT_UV_CHART_PARALLEL");
+    return value && value[0] == '1' && value[1] == '\0';
+  }();
+  return use_parallel && handle.ncharts > 1 ? BLI_system_thread_count() : 1;
+}
+
+template<typename Function>
+static void p_chart_parallel_for(const ParamHandle &handle,
+                                 const int workers,
+                                 const Function &function)
+{
+  /* Bound concurrent factorization work as well as the number of tasks. Use chart
+   * size as a proxy for fill-in: each fourfold increase in the graph size costs
+   * another worker slot. A chart that consumes the budget runs by itself. */
+  const auto slots_for_chart = [&](const int i) {
+    const PChart &chart = *handle.charts[i];
+    const int size = std::max(chart.nfaces, chart.nverts);
+    return std::clamp<int>(std::bit_width(uint(size)) / 2, 1, workers);
+  };
+
+  for (int begin = 0; begin < handle.ncharts;) {
+    int remaining = workers;
+    int end = begin;
+    while (end < handle.ncharts) {
+      const int slots = slots_for_chart(end);
+      if (slots > remaining) {
+        break;
+      }
+      remaining -= slots;
+      end++;
+    }
+    threading::parallel_for(IndexRange::from_begin_end(begin, end), 1, [&](IndexRange range) {
+      for (const int i : range) {
+        function(i);
+      }
+    });
+    begin = end;
+  }
+}
+
 void uv_parametrizer_lscm_begin(ParamHandle *phandle,
                                 bool live,
                                 bool abf,
@@ -4125,49 +4172,73 @@ void uv_parametrizer_lscm_begin(ParamHandle *phandle,
   BLI_assert(phandle->state == PHANDLE_STATE_CONSTRUCTED);
   phandle->state = PHANDLE_STATE_LSCM;
 
+  const int workers = p_chart_worker_count(*phandle);
   for (int i = 0; i < phandle->ncharts; i++) {
     for (PFace *f = phandle->charts[i]->faces; f; f = f->nextlink) {
       p_face_backup_uvs(f);
     }
-    p_chart_lscm_begin(phandle->charts[i], live, abf, use_original_bounds);
+    if (workers == 1) {
+      p_chart_lscm_begin(phandle->charts[i], live, abf, use_original_bounds);
+    }
   }
+  if (workers > 1) {
+    p_chart_parallel_for(*phandle, workers, [&](const int i) {
+      p_chart_lscm_begin(phandle->charts[i], live, abf, use_original_bounds);
+    });
+  }
+}
+
+enum class ChartSolveResult { Skipped, Changed, Failed };
+
+static ChartSolveResult p_chart_lscm_solve_and_finish(const ParamHandle &handle, PChart *chart)
+{
+  if (!chart->context) {
+    return ChartSolveResult::Skipped;
+  }
+  const bool result = p_chart_lscm_solve(&handle, chart);
+
+  if (result && !chart->has_pins) {
+    /* Every call to LSCM will eventually call uv_pack, so rotating here might be redundant. */
+    p_chart_rotate_minimum_area(chart);
+  }
+  else if (result && chart->single_pin) {
+    p_chart_rotate_fit_aabb(chart);
+    p_chart_lscm_transform_single_pin(chart);
+  }
+
+  if (!result || !chart->has_pins) {
+    p_chart_lscm_end(chart);
+  }
+  return result ? ChartSolveResult::Changed : ChartSolveResult::Failed;
 }
 
 void uv_parametrizer_lscm_solve(ParamHandle *phandle, int *count_changed, int *count_failed)
 {
   BLI_assert(phandle->state == PHANDLE_STATE_LSCM);
 
+  const auto count_result = [&](const ChartSolveResult result) {
+    if (result == ChartSolveResult::Changed && count_changed) {
+      ++*count_changed;
+    }
+    if (result == ChartSolveResult::Failed && count_failed) {
+      ++*count_failed;
+    }
+  };
+  const int workers = p_chart_worker_count(*phandle);
+  if (workers > 1) {
+    /* Workers read orig_uv for Live Unwrap and update only chart-local UVs.
+     * Caller-side UV writeback can proceed once every worker has joined. */
+    Array<ChartSolveResult> results(phandle->ncharts);
+    p_chart_parallel_for(*phandle, workers, [&](const int i) {
+      results[i] = p_chart_lscm_solve_and_finish(*phandle, phandle->charts[i]);
+    });
+    for (const ChartSolveResult result : results) {
+      count_result(result);
+    }
+    return;
+  }
   for (int i = 0; i < phandle->ncharts; i++) {
-    PChart *chart = phandle->charts[i];
-
-    if (!chart->context) {
-      continue;
-    }
-    const bool result = p_chart_lscm_solve(phandle, chart);
-
-    if (result && !chart->has_pins) {
-      /* Every call to LSCM will eventually call uv_pack, so rotating here might be redundant. */
-      p_chart_rotate_minimum_area(chart);
-    }
-    else if (result && chart->single_pin) {
-      p_chart_rotate_fit_aabb(chart);
-      p_chart_lscm_transform_single_pin(chart);
-    }
-
-    if (!result || !chart->has_pins) {
-      p_chart_lscm_end(chart);
-    }
-
-    if (result) {
-      if (count_changed != nullptr) {
-        *count_changed += 1;
-      }
-    }
-    else {
-      if (count_failed != nullptr) {
-        *count_failed += 1;
-      }
-    }
+    count_result(p_chart_lscm_solve_and_finish(*phandle, phandle->charts[i]));
   }
 }
 
