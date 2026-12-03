@@ -189,13 +189,22 @@ Main *BLO_memfile_main_get(MemFile *memfile, Main *bmain, Scene **r_scene)
   return bmain_undo;
 }
 
+struct MemFileReader : UndoReader {
+  size_t position;
+  size_t chunk_start;
+  MemFileChunk *chunk;
+};
+
 static int64_t undo_read(FileReader *reader, void *buffer, size_t size)
 {
-  UndoReader *undo = reinterpret_cast<UndoReader *>(reader);
-
-  static size_t seek = SIZE_MAX; /* The current position. */
-  static size_t offset = 0;      /* Size of previous chunks. */
-  static MemFileChunk *chunk = nullptr;
+  auto *undo = static_cast<MemFileReader *>(reinterpret_cast<UndoReader *>(reader));
+  static const bool enabled = []() {
+    const char *env = std::getenv("BLENDER_VRCHAT_OPT_MEMFILE_CHUNK_FAST");
+    return !(env && std::strcmp(env, "0") == 0);
+  }();
+  size_t &seek = undo->position;
+  size_t &offset = undo->chunk_start;
+  MemFileChunk *&chunk = undo->chunk;
   size_t chunkoffset, readsize, totread;
 
   undo->memchunk_identical = true;
@@ -205,18 +214,17 @@ static int64_t undo_read(FileReader *reader, void *buffer, size_t size)
   }
 
   if (seek != size_t(undo->reader.offset)) {
-    chunk = static_cast<MemFileChunk *>(undo->memfile->chunks.first);
-    seek = 0;
+    const size_t target = size_t(reader->offset);
+    if (!enabled || seek == SIZE_MAX || target < offset) {
+      chunk = static_cast<MemFileChunk *>(undo->memfile->chunks.first);
+      offset = 0;
+    }
 
-    while (chunk) {
-      if (seek + chunk->size > size_t(undo->reader.offset)) {
-        break;
-      }
-      seek += chunk->size;
+    while (chunk && target - offset >= chunk->size) {
+      offset += chunk->size;
       chunk = static_cast<MemFileChunk *>(chunk->next);
     }
-    offset = seek;
-    seek = size_t(undo->reader.offset);
+    seek = target;
   }
 
   if (chunk) {
@@ -266,21 +274,22 @@ static int64_t undo_read(FileReader *reader, void *buffer, size_t size)
 
 static void undo_close(FileReader *reader)
 {
-  MEM_delete(reader);
+  MEM_delete(static_cast<MemFileReader *>(reinterpret_cast<UndoReader *>(reader)));
 }
 
 FileReader *BLO_memfile_new_filereader(MemFile *memfile, int undo_direction)
 {
-  UndoReader *undo = MEM_new_zeroed<UndoReader>(__func__);
+  auto *undo = MEM_new_zeroed<MemFileReader>(__func__);
 
   undo->memfile = memfile;
   undo->undo_direction = undo_direction;
+  undo->position = SIZE_MAX;
 
   undo->reader.read = undo_read;
   undo->reader.seek = nullptr;
   undo->reader.close = undo_close;
 
-  return reinterpret_cast<FileReader *>(undo);
+  return &undo->reader;
 }
 
 }  // namespace blender
