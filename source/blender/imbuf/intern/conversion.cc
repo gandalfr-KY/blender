@@ -9,6 +9,7 @@
 
 #include "BLI_array.hh"
 #include "BLI_rect.h"
+#include "BLI_system.h"
 #include "BLI_task.hh"
 
 #include "IMB_filter.hh"
@@ -22,6 +23,14 @@
 #include "OCIO_colorspace.hh"
 
 namespace blender {
+
+#ifdef WITH_IMBUF_AVX2
+namespace imbuf::detail {
+int float_to_byte_avx2(uchar *dst, const float *src, int width);
+int unpremultiply_float_to_byte_avx2(uchar *dst, const float *src, int width);
+int byte_to_float_avx2(float *dst, const uchar *src, int width);
+}  // namespace imbuf::detail
+#endif
 
 /* -------------------------------------------------------------------- */
 
@@ -58,6 +67,9 @@ void IMB_buffer_byte_from_float(uchar *dest,
                                 int stride,
                                 int start_y)
 {
+#ifdef WITH_IMBUF_AVX2
+  const bool use_avx2 = src_channels == 4 && !dither && width >= 4 && BLI_cpu_support_avx2();
+#endif
   for (int y = 0; y < height; y++) {
     const float *from = src + size_t(stride) * y * src_channels;
     uchar *to = dest + size_t(stride) * y * 4;
@@ -88,14 +100,25 @@ void IMB_buffer_byte_from_float(uchar *dest,
           float_to_byte_dither_v4(to, from, dither, x, y + start_y);
         }
       }
-      else if (predivide) {
-        for (int x = 0; x < width; x++, from += 4, to += 4) {
-          premul_float_to_straight_uchar(to, from);
-        }
-      }
       else {
-        for (int x = 0; x < width; x++, from += 4, to += 4) {
-          rgba_float_to_uchar(to, from);
+        int converted = 0;
+#ifdef WITH_IMBUF_AVX2
+        if (use_avx2) {
+          converted = predivide ? imbuf::detail::unpremultiply_float_to_byte_avx2(to, from, width) :
+                                  imbuf::detail::float_to_byte_avx2(to, from, width);
+          from += size_t(converted) * 4;
+          to += size_t(converted) * 4;
+        }
+#endif
+        if (predivide) {
+          for (int x = converted; x < width; x++, from += 4, to += 4) {
+            premul_float_to_straight_uchar(to, from);
+          }
+        }
+        else {
+          for (int x = converted; x < width; x++, from += 4, to += 4) {
+            rgba_float_to_uchar(to, from);
+          }
         }
       }
     }
@@ -157,7 +180,15 @@ void IMB_buffer_float_from_byte(
     const uchar *from = src + size_t(src_stride) * y * 4;
     float *to = dest + size_t(dest_stride) * y * 4;
 
-    for (int x = 0; x < width; x++, from += 4, to += 4) {
+    int converted = 0;
+#ifdef WITH_IMBUF_AVX2
+    if (width >= 2 && BLI_cpu_support_avx2()) {
+      converted = imbuf::detail::byte_to_float_avx2(to, from, width);
+      from += size_t(converted) * 4;
+      to += size_t(converted) * 4;
+    }
+#endif
+    for (int x = converted; x < width; x++, from += 4, to += 4) {
       rgba_uchar_to_float(to, from);
     }
   }
@@ -283,25 +314,34 @@ void IMB_byte_from_float(ImBuf *ibuf)
   ColormanageProcessor processor = ColormanageProcessor::colorspace_processor_new(from_colorspace,
                                                                                   to_colorspace);
 
+  const bool convert_colorspace = !processor.is_noop();
+
   /* At 4 floats per pixel, this is 32KB of data, and fits into typical CPU L1 cache. */
   static constexpr int grain_size = 2048;
   uchar *byte_data = ibuf->byte_data_for_write();
   threading::parallel_for(
       IndexRange(IMB_get_pixel_count(ibuf)), grain_size, [&](const IndexRange range) {
+        const float *source = float_data + range.first() * ibuf->channels;
+        uchar *destination = byte_data + range.first() * 4;
+        if (!convert_colorspace && (!predivide || ibuf->dither == 0.0f)) {
+          IMB_buffer_byte_from_float(
+              destination, source, ibuf->channels, ibuf->dither, predivide, range.size(), 1, ibuf->x);
+          return;
+        }
         /* Copy chunk of source float pixels into a local buffer. */
         Array<float, grain_size * 4> buffer(range.size() * ibuf->channels);
         buffer.as_mutable_span().copy_from(
-            Span(float_data + range.first() * ibuf->channels, buffer.size()));
+            Span(source, buffer.size()));
         /* Unpremultiply alpha if needed. */
         if (predivide) {
           IMB_unpremultiply_rect_float(buffer.data(), ibuf->channels, range.size(), 1);
         }
         /* Convert to byte color space if needed. */
-        if (!processor.is_noop()) {
+        if (convert_colorspace) {
           processor.apply(buffer.data(), range.size(), 1, ibuf->channels, false);
         }
         /* Convert to bytes. */
-        IMB_buffer_byte_from_float(byte_data + range.first() * 4,
+        IMB_buffer_byte_from_float(destination,
                                    buffer.data(),
                                    ibuf->channels,
                                    ibuf->dither,

@@ -127,6 +127,17 @@ set_source_files_properties(
   PROPERTIES HEADER_FILE_ONLY TRUE
 )
 
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+  set(AVX2_SRC intern/imbuf_simd_avx2.cc)
+  if(MSVC)
+    set_source_files_properties(${AVX2_SRC} PROPERTIES COMPILE_FLAGS "/arch:AVX2 /fp:precise")
+  else()
+    set_source_files_properties(${AVX2_SRC} PROPERTIES COMPILE_FLAGS "-mavx2 -mfma -ffp-contract=off")
+  endif()
+  list(APPEND SRC ${AVX2_SRC})
+  add_definitions(-DWITH_IMBUF_AVX2)
+endif()
+
 blender_add_lib(bf_imbuf "${SRC}" "${INC}" "${INC_SYS}" "${LIB}")
 add_library(bf::imbuf ALIAS bf_imbuf)
 

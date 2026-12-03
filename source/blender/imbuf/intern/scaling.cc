@@ -7,8 +7,11 @@
  * \ingroup imbuf
  */
 
+#include "BLI_array.hh"
 #include "BLI_math_interp.hh"
 #include "BLI_math_vector.hh"
+#include "BLI_simd_vec.hh"
+#include "BLI_system.h"
 #include "BLI_task.hh"
 #include "BLI_utildefines.h"
 
@@ -92,6 +95,63 @@ static void to_static_pixel_type(const BufferT *src_buffer,
   }
 }
 
+#ifdef WITH_IMBUF_AVX2
+namespace imbuf::detail {
+int scale_up_row_avx2(const uchar4 *a, const uchar4 *b, float weight, uchar4 *dst, int width);
+int scale_up_row_avx2(const float4 *a, const float4 *b, float weight, float4 *dst, int width);
+int scale_down_row_avx2(const uchar4 *previous, const uchar4 *full, const uchar4 *last,
+                        int count, float sample, float fraction, float inverse,
+                        uchar4 *dst, int width);
+int scale_down_row_avx2(const float4 *previous, const float4 *full, const float4 *last,
+                        int count, float sample, float fraction, float inverse,
+                        float4 *dst, int width);
+}  // namespace imbuf::detail
+#endif
+
+using ScaleVector = simd::SimdFloat4;
+
+template<typename T> static ScaleVector load_scale_vector(const T *src)
+{
+#if BLI_HAVE_SSE2 || defined(_M_X64)
+  if constexpr (std::is_same_v<T, uchar4>) {
+    int packed;
+    memcpy(&packed, src, sizeof(packed));
+    const __m128i zero = _mm_setzero_si128();
+    const __m128i words = _mm_unpacklo_epi8(_mm_cvtsi32_si128(packed), zero);
+    return {_mm_cvtepi32_ps(_mm_unpacklo_epi16(words, zero))};
+  }
+  if constexpr (std::is_same_v<T, float4>) {
+    return ScaleVector::loadu(&src->x);
+  }
+#endif
+  const float4 pixel = load_pixel(src);
+  return ScaleVector::loadu(&pixel.x);
+}
+
+template<typename T> static void store_scale_vector(ScaleVector value, T *dst)
+{
+#if BLI_HAVE_SSE2 || defined(_M_X64)
+  if constexpr (std::is_same_v<T, uchar4>) {
+    /* Compare the fractional part so values immediately below a half stay below it. */
+    const __m128i whole = _mm_cvttps_epi32(value.value);
+    const __m128 fraction = _mm_sub_ps(value.value, _mm_cvtepi32_ps(whole));
+    const __m128i rounded = _mm_sub_epi32(
+        whole, _mm_castps_si128(_mm_cmpge_ps(fraction, _mm_set1_ps(0.5f))));
+    const __m128i words = _mm_packs_epi32(rounded, rounded);
+    const int packed = _mm_cvtsi128_si32(_mm_packus_epi16(words, words));
+    memcpy(dst, &packed, sizeof(packed));
+    return;
+  }
+  if constexpr (std::is_same_v<T, float4>) {
+    value.storeu(&dst->x);
+    return;
+  }
+#endif
+  float4 pixel;
+  value.storeu(&pixel.x);
+  store_pixel(pixel, dst);
+}
+
 template<typename BufferT>
 static void scale_down_x_func(const BufferT *src_buffer,
                               const int2 src_size,
@@ -111,24 +171,31 @@ static void scale_down_x_func(const BufferT *src_buffer,
     threading::parallel_for(IndexRange(ibufy), grain_size, [&](IndexRange range) {
       for (const int y : range) {
         const T *src_ptr = src + (int64_t(y) * ibufx);
+        const T *src_end = src_ptr + ibufx;
         T *dst_ptr = dst + (int64_t(y) * newx);
         float sample = 0.0f;
-        float4 val(0.0f);
+        auto val = ScaleVector::set1(0.0f);
 
         for (int x = 0; x < newx; x++) {
-          float4 nval = -val * sample;
+          auto nval = val.mul(ScaleVector::set1(-1.0f)).mul(ScaleVector::set1(sample));
           sample += add;
-          while (sample >= 1.0f) {
+          while (sample >= 1.0f && src_ptr < src_end) {
             sample -= 1.0f;
-            nval += load_pixel(src_ptr);
+            nval = nval.add(load_scale_vector(src_ptr));
             src_ptr++;
           }
 
-          val = load_pixel(src_ptr);
-          src_ptr++;
+          /* Rounding can exhaust the source before the fractional sample. */
+          val = ScaleVector::set1(0.0f);
+          if (src_ptr < src_end) {
+            val = load_scale_vector(src_ptr++);
+          }
+          else {
+            sample = 0.0f;
+          }
 
-          float4 pix = (nval + sample * val) * inv_add;
-          store_pixel(pix, dst_ptr);
+          const auto pixel = nval.add(ScaleVector::set1(sample).mul(val));
+          store_scale_vector(pixel.mul(ScaleVector::set1(inv_add)), dst_ptr);
           dst_ptr++;
 
           sample -= 1.0f;
@@ -153,31 +220,67 @@ static void scale_down_y_func(const BufferT *src_buffer,
     const float add = (ibufy - 0.01f) / newy;
     const float inv_add = 1.0f / add;
 
-    const int grain_size = threaded ? 32 : ibufx;
-    threading::parallel_for(IndexRange(ibufx), grain_size, [&](IndexRange range) {
-      for (const int x : range) {
-        const T *src_ptr = src + x;
-        T *dst_ptr = dst + x;
-        float sample = 0.0f;
-        float4 val(0.0f);
+    struct Row {
+      int first_full;
+      int last;
+      float sample;
+      float fraction;
+    };
+    Array<Row> rows(newy);
+    int src_row = 0;
+    float sample = 0.0f;
+    for (Row &row : rows) {
+      row.first_full = src_row;
+      row.sample = sample;
+      sample += add;
+      while (sample >= 1.0f && src_row < ibufy) {
+        sample -= 1.0f;
+        src_row++;
+      }
+      row.last = src_row;
+      row.fraction = 0.0f;
+      if (src_row < ibufy) {
+        src_row++;
+        row.fraction = sample;
+      }
+      sample = row.fraction - 1.0f;
+    }
 
-        for (int y = 0; y < newy; y++) {
-          float4 nval = -val * sample;
-          sample += add;
-          while (sample >= 1.0f) {
-            sample -= 1.0f;
-            nval += load_pixel(src_ptr);
-            src_ptr += ibufx;
+#ifdef WITH_IMBUF_AVX2
+    [[maybe_unused]] const bool use_avx2 =
+        (std::is_same_v<T, uchar4> || std::is_same_v<T, float4>) && BLI_cpu_support_avx2();
+#endif
+    threading::parallel_for(IndexRange(newy), threaded ? 8 : newy, [&](IndexRange range) {
+      for (const int y : range) {
+        const Row &row = rows[y];
+        const T *full = src + int64_t(row.first_full) * ibufx;
+        const T *previous = y == 0 ? nullptr : full - ibufx;
+        const T *last = row.last < ibufy ? src + int64_t(row.last) * ibufx : nullptr;
+        const int full_count = row.last - row.first_full;
+        T *out = dst + int64_t(y) * ibufx;
+        int x = 0;
+#ifdef WITH_IMBUF_AVX2
+        if constexpr (std::is_same_v<T, uchar4> || std::is_same_v<T, float4>) {
+          if (use_avx2) {
+            x = imbuf::detail::scale_down_row_avx2(previous, full, last,
+                                                  full_count, row.sample,
+                                                  row.fraction, inv_add, out, ibufx);
           }
-
-          val = load_pixel(src_ptr);
-          src_ptr += ibufx;
-
-          float4 pix = (nval + sample * val) * inv_add;
-          store_pixel(pix, dst_ptr);
-          dst_ptr += ibufx;
-
-          sample -= 1.0f;
+        }
+#endif
+        const auto weight = ScaleVector::set1(row.sample);
+        const auto fraction = ScaleVector::set1(row.fraction);
+        const auto inverse = ScaleVector::set1(inv_add);
+        for (; x < ibufx; x++) {
+          const auto prev = previous ? load_scale_vector(previous + x) : ScaleVector::set1(0.0f);
+          auto sum = weight.mul(prev.mul(ScaleVector::set1(-1.0f)));
+          for (int i = 0; i < full_count; i++) {
+            sum = sum.add(load_scale_vector(full + int64_t(i) * ibufx + x));
+          }
+          if (last) {
+            sum = sum.add(fraction.mul(load_scale_vector(last + x)));
+          }
+          store_scale_vector(sum.mul(inverse), out + x);
         }
       }
     });
@@ -212,29 +315,21 @@ static void scale_up_x_func(const BufferT *src_buffer,
       threading::parallel_for(IndexRange(ibufy), grain_size, [&](IndexRange range) {
         for (const int y : range) {
           float sample = -0.5f + add * 0.5f;
-          int counter = 0;
+          int next = 1;
           const T *src_ptr = src + (int64_t(y) * ibufx);
           T *dst_ptr = dst + (int64_t(y) * newx);
-          float4 val = load_pixel(src_ptr);
-          float4 nval = load_pixel(src_ptr + 1);
-          float4 diff = nval - val;
-          if (ibufx > 2) {
-            src_ptr += 2;
-            counter += 2;
-          }
+          auto val = load_scale_vector(src_ptr);
+          auto nval = load_scale_vector(src_ptr + 1);
+          auto diff = nval.sub(val);
           for (int x = 0; x < newx; x++) {
             if (sample >= 1.0f) {
               sample -= 1.0f;
               val = nval;
-              nval = load_pixel(src_ptr);
-              diff = nval - val;
-              if (counter + 1 < ibufx) {
-                src_ptr++;
-                counter++;
-              }
+              next = std::min(next + 1, ibufx - 1);
+              nval = load_scale_vector(src_ptr + next);
+              diff = nval.sub(val);
             }
-            float4 pix = val + math::max(sample, 0.0f) * diff;
-            store_pixel(pix, dst_ptr);
+            store_scale_vector(val.add(ScaleVector::set1(math::max(sample, 0.0f)).mul(diff)), dst_ptr);
             dst_ptr++;
             sample += add;
           }
@@ -265,37 +360,45 @@ static void scale_up_y_func(const BufferT *src_buffer,
       }
     }
     else {
-      const int grain_size = threaded ? 32 : ibufx;
-      threading::parallel_for(IndexRange(ibufx), grain_size, [&](IndexRange range) {
-        for (const int x : range) {
-          float sample = -0.5f + add * 0.5f;
-          int counter = 0;
-          const T *src_ptr = src + x;
-          T *dst_ptr = dst + x;
-
-          float4 val = load_pixel(src_ptr);
-          float4 nval = load_pixel(src_ptr + ibufx);
-          float4 diff = nval - val;
-          if (ibufy > 2) {
-            src_ptr += ibufx * 2;
-            counter += 2;
-          }
-
-          for (int y = 0; y < newy; y++) {
-            if (sample >= 1.0f) {
-              sample -= 1.0f;
-              val = nval;
-              nval = load_pixel(src_ptr);
-              diff = nval - val;
-              if (counter + 1 < ibufy) {
-                src_ptr += ibufx;
-                ++counter;
-              }
+      struct Row {
+        int first;
+        int second;
+        float weight;
+      };
+      Array<Row> rows(newy);
+      float sample = -0.5f + add * 0.5f;
+      int row = 0;
+      for (Row &entry : rows) {
+        if (sample >= 1.0f) {
+          sample -= 1.0f;
+          row = std::min(row + 1, ibufy - 1);
+        }
+        entry = {row, std::min(row + 1, ibufy - 1), math::max(sample, 0.0f)};
+        sample += add;
+      }
+#ifdef WITH_IMBUF_AVX2
+      [[maybe_unused]] const bool use_avx2 =
+          (std::is_same_v<T, uchar4> || std::is_same_v<T, float4>) && BLI_cpu_support_avx2();
+#endif
+      threading::parallel_for(IndexRange(newy), threaded ? 8 : newy, [&](IndexRange range) {
+        for (const int y : range) {
+          const Row &entry = rows[y];
+          const T *a = src + int64_t(entry.first) * ibufx;
+          const T *b = src + int64_t(entry.second) * ibufx;
+          T *out = dst + int64_t(y) * ibufx;
+          int x = 0;
+#ifdef WITH_IMBUF_AVX2
+          if constexpr (std::is_same_v<T, uchar4> || std::is_same_v<T, float4>) {
+            if (use_avx2) {
+              x = imbuf::detail::scale_up_row_avx2(a, b, entry.weight, out, ibufx);
             }
-            float4 pix = val + math::max(sample, 0.0f) * diff;
-            store_pixel(pix, dst_ptr);
-            dst_ptr += ibufx;
-            sample += add;
+          }
+#endif
+          const auto weight = ScaleVector::set1(entry.weight);
+          for (; x < ibufx; x++) {
+            const auto value = load_scale_vector(a + x);
+            store_scale_vector(value.add(weight.mul(load_scale_vector(b + x).sub(value))),
+                               out + x);
           }
         }
       });

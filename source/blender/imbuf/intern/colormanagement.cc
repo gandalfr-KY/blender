@@ -45,6 +45,7 @@
 #include "BLI_string.h"
 #include "BLI_string_ref.hh"
 #include "BLI_string_utf8.h"
+#include "BLI_system.h"
 #include "BLI_task.hh"
 #include "BLI_threads.h"
 #include "BLI_vector_set.hh"
@@ -2074,6 +2075,30 @@ void IMB_colormanagement_scene_linear_to_colorspace(float *buffer,
   processor->apply(img);
 }
 
+#ifdef WITH_IMBUF_AVX2
+namespace imbuf::detail {
+int premultiply_byte_avx2(uchar *dst, const uchar *src, int width);
+int srgb_byte_to_float_avx2(
+    float *dst, const uchar *src, int width, const float *table, bool premultiply);
+}  // namespace imbuf::detail
+
+static const float *texture_srgb_table()
+{
+  /* Match the texture path's existing sRGB approximation at each byte input. */
+  static const auto table = [] {
+    std::array<float, 256> result;
+    for (int i = 0; i < 256; i++) {
+      const float value = float(i) * (1.0f / 255.0f);
+      float rgb[3] = {value, value, value};
+      srgb_to_linearrgb_v3_v3(rgb, rgb);
+      result[i] = rgb[0];
+    }
+    return result;
+  }();
+  return table.data();
+}
+#endif
+
 void IMB_colormanagement_imbuf_to_byte_texture(uchar *out_buffer,
                                                const int offset_x,
                                                const int offset_y,
@@ -2101,7 +2126,15 @@ void IMB_colormanagement_imbuf_to_byte_texture(uchar *out_buffer,
 
     if (use_premultiply) {
       /* Premultiply only. */
-      for (int x = 0; x < width; x++, in += 4, out += 4) {
+      int converted = 0;
+#ifdef WITH_IMBUF_AVX2
+      if (width >= 2 && BLI_cpu_support_avx2()) {
+        converted = imbuf::detail::premultiply_byte_avx2(out, in, width);
+        in += size_t(converted) * 4;
+        out += size_t(converted) * 4;
+      }
+#endif
+      for (int x = converted; x < width; x++, in += 4, out += 4) {
         out[0] = (in[0] * in[3]) >> 8;
         out[1] = (in[1] * in[3]) >> 8;
         out[2] = (in[2] * in[3]) >> 8;
@@ -2183,7 +2216,16 @@ void IMB_colormanagement_imbuf_to_float_texture(float *out_buffer,
         const size_t out_offset = y * width;
         const uchar *in = in_buffer + in_offset * 4;
         float *out = out_buffer + out_offset * 4;
-        for (int x = 0; x < width; x++, in += 4, out += 4) {
+        int converted = 0;
+#ifdef WITH_IMBUF_AVX2
+        if (!processor && width >= 2 && BLI_cpu_support_avx2()) {
+          converted = imbuf::detail::srgb_byte_to_float_avx2(
+              out, in, width, texture_srgb_table(), use_premultiply);
+          in += size_t(converted) * 4;
+          out += size_t(converted) * 4;
+        }
+#endif
+        for (int x = converted; x < width; x++, in += 4, out += 4) {
           /* Convert to scene linear and premultiply. */
           float pixel[4];
           rgba_uchar_to_float(pixel, in);
