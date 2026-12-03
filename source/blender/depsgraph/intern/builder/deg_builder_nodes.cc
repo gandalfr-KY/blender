@@ -17,6 +17,7 @@
 #include "MEM_guardedalloc.h"
 
 #include "BLI_listbase.h"
+#include "BLI_path_utils.hh"
 #include "BLI_span.hh"
 #include "BLI_utildefines.h"
 
@@ -120,6 +121,15 @@ namespace blender::deg {
 
 /* **** General purpose functions **** */
 
+static bool relations_build_fast_enabled()
+{
+  static const bool enabled = [] {
+    const char *value = BLI_getenv("BLENDER_VRCHAT_OPT_DEG_RELATIONS_BUILD_FAST");
+    return !(value && STREQ(value, "0"));
+  }();
+  return enabled;
+}
+
 DepsgraphNodeBuilder::DepsgraphNodeBuilder(Main *bmain,
                                            Depsgraph *graph,
                                            DepsgraphBuilderCache *cache)
@@ -145,6 +155,14 @@ DepsgraphNodeBuilder::~DepsgraphNodeBuilder()
 IDNode *DepsgraphNodeBuilder::add_id_node(ID *id)
 {
   BLI_assert(id->session_uid != MAIN_ID_SESSION_UID_UNSET);
+
+  if (relations_build_fast_enabled()) {
+    /* Every operation added by the builder goes through here. Repeated visits need only the
+     * existing node. The saved evaluation state is transferred on its first insertion. */
+    if (IDNode *existing_node = graph_->find_id_node(id)) {
+      return existing_node;
+    }
+  }
 
   const ID_Type id_type = GS(id->name);
   IDNode *id_node = nullptr;
@@ -371,6 +389,12 @@ ID *DepsgraphNodeBuilder::ensure_cow_id(ID *id_orig)
 
 void DepsgraphNodeBuilder::begin_build()
 {
+  const int64_t previous_id_count = graph_->id_nodes.size();
+  if (relations_build_fast_enabled()) {
+    id_info_hash_.reserve(previous_id_count);
+    saved_entry_tags_.reserve(graph_->entry_tags.size());
+  }
+
   /* Store existing evaluated versions of datablock, so we can re-use
    * them for new ID nodes. */
   for (IDNode *id_node : graph_->id_nodes) {
@@ -409,6 +433,9 @@ void DepsgraphNodeBuilder::begin_build()
 
   /* Make sure graph has no nodes left from previous state. */
   graph_->clear_all_nodes();
+  if (relations_build_fast_enabled()) {
+    graph_->id_hash.reserve(previous_id_count);
+  }
   graph_->operations.clear();
   graph_->entry_tags.clear();
 }
