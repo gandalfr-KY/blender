@@ -175,7 +175,7 @@ class TextureMarginMap {
             int xx = x - directions[i][0];
             int yy = y - directions[i][1];
 
-            if (xx >= 0 && xx < w_ && yy >= 0 && yy < w_ && !IsDijkstraPixel(get_pixel(xx, yy))) {
+            if (xx >= 0 && xx < w_ && yy >= 0 && yy < h_ && !IsDijkstraPixel(get_pixel(xx, yy))) {
               set_pixel(x, y, PackDijkstraPixel(distances[i], i));
               active_pixels.append(DijkstraActivePixel(distances[i], x, y));
               break;
