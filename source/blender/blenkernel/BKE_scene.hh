@@ -344,7 +344,9 @@ Depsgraph *BKE_scene_get_depsgraph(const Scene *scene, const ViewLayer *view_lay
 Depsgraph *BKE_scene_ensure_depsgraph(Main *bmain, Scene *scene, ViewLayer *view_layer);
 
 GHash *BKE_scene_undo_depsgraphs_extract(Main *bmain);
-void BKE_scene_undo_depsgraphs_restore(Main *bmain, GHash *depsgraph_extract);
+void BKE_scene_undo_depsgraphs_restore(Main *bmain,
+                                       GHash *depsgraph_extract,
+                                       bool need_relations_update = true);
 
 void BKE_scene_transform_orientation_remove(Scene *scene, TransformOrientation *orientation);
 TransformOrientation *BKE_scene_transform_orientation_find(const Scene *scene, int index);

@@ -11,6 +11,7 @@
 #include "BLI_math_vector_types.hh"
 #include "BLI_sys_types.h"
 #include "BLI_utility_mixins.hh"
+#include "BLI_vector.hh"
 struct BlendHandle;
 namespace blender {
 
@@ -58,7 +59,21 @@ enum eBlenFileType {
   // BLENFILETYPE_RUNTIME = 3, /* UNUSED */
 };
 
+struct MemFileUndoDeltaInfo {
+  bool can_use_delta = false;
+  bool any_id_added = false;
+  bool any_id_removed = false;
+  bool any_id_renamed = false;
+  bool any_scene_or_collection_changed = false;
+  bool any_shapekey_related_changed = false;
+  bool any_nodetree_owner_changed = false;
+  bool any_armature_changed = false;
+  bool need_depsgraph_relations_update = true;
+  Vector<ID *> reread_ids;
+};
+
 struct BlendFileData : NonCopyable, NonMovable {
+  MemFileUndoDeltaInfo undo_delta;
   Main *main = nullptr;
   UserDef *user = nullptr;
 

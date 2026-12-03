@@ -36,12 +36,17 @@
 #define DNA_DEPRECATED_ALLOW
 
 #include "DNA_asset_types.h"
+#include "DNA_camera_types.h"
+#include "DNA_light_types.h"
+#include "DNA_object_types.h"
 #include "DNA_collection_types.h"
 #include "DNA_constraint_types.h"
 #include "DNA_fileglobal_types.h"
 #include "DNA_genfile.h"
 #include "DNA_key_types.h"
 #include "DNA_layer_types.h"
+#include "DNA_mesh_types.h"
+#include "DNA_modifier_types.h"
 #include "DNA_node_types.h"
 #include "DNA_packedFile_types.h"
 #include "DNA_screen_types.h"
@@ -615,6 +620,15 @@ static BHeadN *get_bhead(FileData *fd)
       if (fd->is_eof) {
         /* pass */
       }
+      else if ((fd->flags & FD_FLAGS_IS_MEMFILE) && bhead->code == BLO_CODE_DNA1) {
+        bool identical;
+        if (!BLO_memfile_skip_and_check_identical(fd->file, bhead->len, &identical)) {
+          fd->is_eof = true;
+        }
+        else {
+          return get_bhead(fd);
+        }
+      }
 #ifdef USE_BHEAD_READ_ON_DEMAND
       else if (fd->file->seek != nullptr && BHEAD_USE_READ_ON_DEMAND(bhead)) {
         /* Delay reading bhead content. */
@@ -711,6 +725,30 @@ BHead *blo_bhead_prev(FileData * /*fd*/, BHead *thisblock)
   return (prev) ? &prev->bhead : nullptr;
 }
 
+static bool undo_peek_reusable_id(FileData *fd)
+{
+  if (!fd->undo_pending_bhead || fd->bmain->split_mains->size() != 1) {
+    return false;
+  }
+  uint uid;
+  BHead &header = *fd->undo_pending_bhead;
+  if (!BLO_memfile_try_peek_identical_id_run(fd->file, &uid, &header, &fd->undo_pending_bytes) ||
+      header.nr != 1 || header.len <= 0 || header.code == ID_LI ||
+      header.code == ID_LINK_PLACEHOLDER)
+  {
+    return false;
+  }
+  ID *id = fd->old_idmap_uid.lookup_default(uid, nullptr);
+  if (!id || header.code != GS(id->name) || ID_IS_LINKED(id) ||
+      (id->tag & ID_TAG_UNDO_OLD_ID_REUSED_UNCHANGED) ||
+      (BKE_idtype_get_info_from_id(id)->flags & IDTYPE_FLAGS_NO_MEMFILE_UNDO))
+  {
+    return false;
+  }
+  fd->undo_pending_id = id;
+  return true;
+}
+
 BHead *blo_bhead_next(FileData *fd, BHead *thisblock)
 {
   BHeadN *new_bhead = nullptr;
@@ -724,6 +762,11 @@ BHead *blo_bhead_next(FileData *fd, BHead *thisblock)
     /* get the next BHeadN. If it doesn't exist we read in the next one */
     new_bhead = new_bhead->next;
     if (new_bhead == nullptr) {
+      /* The data reader needs to see the next ID's code to stop consuming DATA blocks.
+       * Defer the actual move until the current ID has been fully restored. */
+      if (fd->undo_pending_id || undo_peek_reusable_id(fd)) {
+        return fd->undo_pending_bhead;
+      }
       new_bhead = get_bhead(fd);
     }
   }
@@ -1466,12 +1509,6 @@ void blo_filedata_free(FileData *fd)
   if (fd->libmap) {
     oldnewmap_free(fd->libmap);
   }
-  if (fd->old_idmap_uid != nullptr) {
-    BKE_main_idmap_destroy(fd->old_idmap_uid);
-  }
-  if (fd->new_idmap_uid != nullptr) {
-    BKE_main_idmap_destroy(fd->new_idmap_uid);
-  }
   blo_cache_storage_end(fd);
   if (fd->bheadmap) {
     MEM_delete(fd->bheadmap);
@@ -1634,15 +1671,25 @@ static void change_ID_pointer_to_real_ID_pointer(FileData *basefd, void *old, vo
 
 void blo_make_old_idmap_from_main(FileData *fd, Main *bmain)
 {
-  if (fd->old_idmap_uid != nullptr) {
-    BKE_main_idmap_destroy(fd->old_idmap_uid);
+  int64_t id_count = 0;
+  for (const ListBaseT<ID> *list : BKE_main_lists_get(*bmain)) {
+    id_count += BLI_listbase_count(list);
   }
-  fd->old_idmap_uid = BKE_main_idmap_create(bmain, false, nullptr, MAIN_IDMAP_TYPE_UID);
+  fd->old_idmap_uid.clear();
+  fd->old_idmap_uid.reserve(id_count);
+  ID *id;
+  FOREACH_MAIN_ID_BEGIN (bmain, id) {
+    BLI_assert(id->session_uid != MAIN_ID_SESSION_UID_UNSET);
+    fd->old_idmap_uid.add_new(id->session_uid, id);
+  }
+  FOREACH_MAIN_ID_END;
+  fd->libmap->map.reserve(id_count);
 }
 
 struct BLOCacheStorage {
   GHash *cache_map;
   MemArena *memarena;
+  Set<uint> registered_ids;
 };
 
 struct BLOCacheStorageValue {
@@ -1734,10 +1781,14 @@ void blo_cache_storage_init(FileData *fd, Main *bmain)
 {
   if (fd->flags & FD_FLAGS_IS_MEMFILE) {
     BLI_assert(fd->cache_storage == nullptr);
-    fd->cache_storage = MEM_new_uninitialized<BLOCacheStorage>(__func__);
+    fd->cache_storage = MEM_new<BLOCacheStorage>(__func__);
     fd->cache_storage->memarena = BLI_memarena_new(BLI_MEMARENA_STD_BUFSIZE, __func__);
     fd->cache_storage->cache_map = BLI_ghash_new(
         BKE_idtype_cache_key_hash, BKE_idtype_cache_key_cmp, __func__);
+
+    if (!(fd->skip_flags & BLO_READ_SKIP_UNDO_OLD_MAIN)) {
+      return;
+    }
 
     ListBaseT<ID> *lb;
     FOREACH_MAIN_LISTBASE_BEGIN (bmain, lb) {
@@ -1755,6 +1806,7 @@ void blo_cache_storage_init(FileData *fd, Main *bmain)
         if (ID_IS_LINKED(id)) {
           continue;
         }
+        fd->cache_storage->registered_ids.add(id->session_uid);
         BKE_idtype_id_foreach_cache(id, blo_cache_storage_entry_register, fd->cache_storage);
       }
       FOREACH_MAIN_LISTBASE_ID_END;
@@ -1768,7 +1820,7 @@ void blo_cache_storage_init(FileData *fd, Main *bmain)
 
 void blo_cache_storage_old_bmain_clear(FileData *fd, Main *bmain_old)
 {
-  if (fd->cache_storage != nullptr) {
+  if (fd->cache_storage != nullptr && !fd->cache_storage->registered_ids.is_empty()) {
     ListBaseT<ID> *lb;
     FOREACH_MAIN_LISTBASE_BEGIN (bmain_old, lb) {
       ID *id = static_cast<ID *>(lb->first);
@@ -1782,7 +1834,7 @@ void blo_cache_storage_old_bmain_clear(FileData *fd, Main *bmain_old)
       }
 
       FOREACH_MAIN_LISTBASE_ID_BEGIN (lb, id) {
-        if (ID_IS_LINKED(id)) {
+        if (!fd->cache_storage->registered_ids.contains(id->session_uid)) {
           continue;
         }
         BKE_idtype_id_foreach_cache(id, blo_cache_storage_entry_clear_in_old, fd->cache_storage);
@@ -2689,7 +2741,8 @@ static bool library_filepath_is_valid(const Library *lib)
   return std::memchr(lib->filepath, '\0', sizeof(lib->filepath)) != nullptr;
 }
 
-static void direct_link_library(FileData *fd, Library *lib, Main *main)
+/* Returns true when the duplicate Library has been consumed. */
+static bool direct_link_library(FileData *fd, Library *lib, Main *main)
 {
   if (!library_filepath_is_valid(lib)) [[unlikely]] {
     blo_readfile_invalidate(fd, main, "Corrupt .blend file, invalid library file path");
@@ -2742,7 +2795,7 @@ static void direct_link_library(FileData *fd, Library *lib, Main *main)
       fd->bmain->split_mains->add_new(newmain);
       BLI_assert((*fd->bmain->split_mains)[0] == fd->bmain);
 
-      return;
+      return true;
     }
   }
 
@@ -2809,6 +2862,7 @@ static void direct_link_library(FileData *fd, Library *lib, Main *main)
 
   /* Should always be null, Library IDs in Blender are always local. */
   lib->id.lib = nullptr;
+  return false;
 }
 
 /* Always call this once you have loaded new library data to set the relative paths correctly
@@ -2899,12 +2953,14 @@ static void placeholders_ensure_valid(Main *bmain)
   }
 }
 
-static bool direct_link_id(FileData *fd,
-                           Main *main,
-                           const int tag,
-                           const ID_Readfile_Data::Tags id_read_tags,
-                           ID *id,
-                           ID *id_old)
+enum class DirectLinkIDResult { Success, Failed, DuplicateConsumed };
+
+static DirectLinkIDResult direct_link_id(FileData *fd,
+                                         Main *main,
+                                         const int tag,
+                                         const ID_Readfile_Data::Tags id_read_tags,
+                                         ID *id,
+                                         ID *id_old)
 {
   BlendDataReader reader = {fd};
   /* Sharing is only allowed within individual data-blocks currently. The clearing is done
@@ -2917,7 +2973,7 @@ static bool direct_link_id(FileData *fd,
   if (BLO_readfile_id_runtime_tags(*id).is_link_placeholder) {
     /* For placeholder we only need to set the tag, no further data to read. */
     id->tag = tag;
-    return true;
+    return DirectLinkIDResult::Success;
   }
 
   const IDTypeInfo *id_type = BKE_idtype_get_info_from_id(id);
@@ -2934,7 +2990,9 @@ static bool direct_link_id(FileData *fd,
       success = BKE_screen_blend_read_data(&reader, id_cast<bScreen *>(id));
       break;
     case ID_LI:
-      direct_link_library(fd, id_cast<Library *>(id), main);
+      if (direct_link_library(fd, id_cast<Library *>(id), main)) {
+        return DirectLinkIDResult::DuplicateConsumed;
+      }
       break;
     default:
       /* Do nothing. Handled by IDTypeInfo callback. */
@@ -2947,7 +3005,7 @@ static bool direct_link_id(FileData *fd,
         id, blo_cache_storage_entry_restore_in_new, reader.fd->cache_storage);
   }
 
-  return success;
+  return success ? DirectLinkIDResult::Success : DirectLinkIDResult::Failed;
 }
 
 /* Read all data associated with a datablock into datamap. */
@@ -3111,8 +3169,9 @@ static void read_undo_reuse_noundo_local_ids(FileData *fd)
 
     /* Update mappings accordingly. */
     for (ID &id_iter : *new_lb) {
-      BKE_main_idmap_insert_id(fd->new_idmap_uid, &id_iter);
+      fd->new_idmap_uid.add_new(id_iter.session_uid, &id_iter);
       id_iter.tag |= ID_TAG_UNDO_OLD_ID_REUSED_NOUNDO;
+      fd->reused_noundo_ids.append(&id_iter);
     }
   }
 }
@@ -3140,7 +3199,8 @@ static void read_undo_move_libmain_data(FileData *fd, Main *libmain, BHead *bhea
   curlib->runtime->archived_libraries = {};
 
   curlib->id.tag |= ID_TAG_UNDO_OLD_ID_REUSED_NOUNDO;
-  BKE_main_idmap_insert_id(fd->new_idmap_uid, &curlib->id);
+  fd->reused_noundo_ids.append(&curlib->id);
+  fd->new_idmap_uid.add_new(curlib->id.session_uid, &curlib->id);
   if (bhead != nullptr) {
     oldnewmap_lib_insert(fd, bhead->old, &curlib->id, GS(curlib->id.name));
   }
@@ -3150,7 +3210,7 @@ static void read_undo_move_libmain_data(FileData *fd, Main *libmain, BHead *bhea
   FOREACH_MAIN_ID_BEGIN (libmain, id_iter) {
     /* There should never be any packed ID in a regular library. */
     BLI_assert(!ID_IS_PACKED(id_iter));
-    BKE_main_idmap_insert_id(fd->new_idmap_uid, id_iter);
+    fd->new_idmap_uid.add_new(id_iter->session_uid, id_iter);
     /* Presume that all linked IDs moved from old to new Main are unused. The ones actually still
      * used in the loaded new Main will be removed from this set when their BHead is processed (see
      * #read_libblock_undo_restore_linked).
@@ -3287,7 +3347,7 @@ static void read_undo_libraries_cleanup_unused_ids(FileData *fd)
       ListBaseT<ID> *old_lb = which_libbase(old_bmain, idcode);
       BLI_remlink(new_lb, unused_id);
       unused_id->lib = nullptr;
-      BKE_main_idmap_remove_id(fd->new_idmap_uid, unused_id);
+      fd->new_idmap_uid.remove(unused_id->session_uid);
       BLI_addtail(old_lb, unused_id);
       /* NOTE: There should be no need to update ID pointers mapping (`fd->libmap`) here, as
        * these IDs should not be in there in the first place. */
@@ -3327,8 +3387,7 @@ static bool read_libblock_undo_restore_linked(
                libmain->curlib ? libmain->curlib->filepath : "<nullptr>");
     /* The Library ID 'owning' this linked ID should already have been moved to new main by a call
      * to #read_libblock_undo_restore_library. */
-    BLI_assert(*r_id_old == static_cast<ID *>(BKE_main_idmap_lookup_uid(
-                                fd->new_idmap_uid, (*r_id_old)->session_uid)));
+    BLI_assert(*r_id_old == fd->new_idmap_uid.lookup_default((*r_id_old)->session_uid, nullptr));
   }
   else {
     CLOG_DEBUG(&LOG_UNDO,
@@ -3337,8 +3396,7 @@ static bool read_libblock_undo_restore_linked(
                libmain->curlib ? libmain->curlib->filepath : "<nullptr>");
     /* The Library ID 'owning' this linked ID should already have been moved to new main by a call
      * to #read_libblock_undo_restore_library. */
-    BLI_assert(*r_id_old ==
-               static_cast<ID *>(BKE_main_idmap_lookup_uid(fd->new_idmap_uid, id->session_uid)));
+    BLI_assert(*r_id_old == fd->new_idmap_uid.lookup_default(id->session_uid, nullptr));
   }
 
   oldnewmap_lib_insert(fd, bhead->old, *r_id_old, GS((*r_id_old)->name));
@@ -3352,7 +3410,7 @@ static bool read_libblock_undo_restore_linked(
 
 /* For undo, restore unchanged local datablock from old main. */
 static void read_libblock_undo_restore_identical(
-    FileData *fd, Main *main, const ID * /*id*/, ID *id_old, BHead *bhead, const int id_tag)
+    FileData *fd, Main *main, ID *id_old, const BHead *bhead, const int id_tag)
 {
   BLI_assert((fd->skip_flags & BLO_READ_SKIP_UNDO_OLD_MAIN) == 0);
   BLI_assert(id_old != nullptr);
@@ -3363,10 +3421,17 @@ static void read_libblock_undo_restore_identical(
   /* Also do not set #ID_Readfile_Data::Tags.needs_linking, this ID will never be re-liblinked,
    * hence that tag will never be cleared, leading to critical issue in link/append code. */
   /* Some tags need to be preserved here. */
+  const bool preserve_users = fd->undo_delta && fd->undo_delta->can_use_delta &&
+                              id_old->lib == nullptr;
+  const int preserved_tags = ID_TAG_KEEP_ON_UNDO |
+                             (preserve_users ? ID_TAG_EXTRAUSER | ID_TAG_EXTRAUSER_SET : 0);
+  fd->undo_preserved_users |= preserve_users;
   id_old->tag = ((id_tag | ID_TAG_UNDO_OLD_ID_REUSED_UNCHANGED) & ~ID_TAG_KEEP_ON_UNDO) |
-                (id_old->tag & ID_TAG_KEEP_ON_UNDO);
+                (id_old->tag & preserved_tags);
   id_old->lib = main->curlib;
-  id_old->us = ID_FAKE_USERS(id_old);
+  if (!preserve_users) {
+    id_old->us = ID_FAKE_USERS(id_old);
+  }
   /* Do not reset id->icon_id here, memory allocated for it remains valid. */
   /* Needed because .blend may have been saved with crap value here... */
   id_old->newid = nullptr;
@@ -3388,7 +3453,7 @@ static void read_libblock_undo_restore_identical(
    * remapped, so no need to store this info here. */
   oldnewmap_lib_insert(fd, bhead->old, id_old, bhead->code);
 
-  BKE_main_idmap_insert_id(fd->new_idmap_uid, id_old);
+  fd->new_idmap_uid.add_new(id_old->session_uid, id_old);
 
   if (GS(id_old->name) == ID_OB) {
     Object *ob = id_cast<Object *>(id_old);
@@ -3403,9 +3468,8 @@ static void read_libblock_undo_restore_identical(
       BLI_assert(lib->archive_parent_library);
       /* The 'normal' parent of this archive library should already have been moved into the new
        * Main. */
-      BLI_assert(BKE_main_idmap_lookup_uid(fd->new_idmap_uid,
-                                           lib->archive_parent_library->id.session_uid) ==
-                 &lib->archive_parent_library->id);
+      BLI_assert(fd->new_idmap_uid.lookup_default(lib->archive_parent_library->id.session_uid,
+                                                  nullptr) == &lib->archive_parent_library->id);
       /* The archive library ID has been moved in the new Main, but not its own old split main, as
        * these packed IDs should be handled like local ones in undo case. So a new split libmain
        * needs to be created to contain its packed IDs. */
@@ -3489,8 +3553,6 @@ static void read_libblock_undo_restore_at_old_address(FileData *fd, Main *main, 
 static bool read_libblock_undo_restore(
     FileData *fd, Main *main, BHead *bhead, const int id_tag, ID **r_id_old)
 {
-  BLI_assert(fd->old_idmap_uid != nullptr);
-
   /* Get pointer to memory of new ID that we will be reading. */
   const ID *id = static_cast<const ID *>(peek_struct_undo(fd, bhead));
   const IDTypeInfo *id_type = BKE_idtype_get_info_from_id(id);
@@ -3507,9 +3569,7 @@ static bool read_libblock_undo_restore(
 
   /* Find the 'current' existing ID we want to reuse instead of the one we
    * would read from the undo memfile. */
-  ID *id_old = (fd->old_idmap_uid != nullptr) ?
-                   BKE_main_idmap_lookup_uid(fd->old_idmap_uid, id->session_uid) :
-                   nullptr;
+  ID *id_old = fd->old_idmap_uid.lookup_default(id->session_uid, nullptr);
 
   if (bhead->code == ID_LI) {
     /* Restore library datablock, if possible.
@@ -3540,8 +3600,7 @@ static bool read_libblock_undo_restore(
      * data that cannot be restored on undo, so no remapping should exist for it in the ID
      * oldnewmap. */
     if (id_old) {
-      BLI_assert(id_old ==
-                 static_cast<ID *>(BKE_main_idmap_lookup_uid(fd->new_idmap_uid, id->session_uid)));
+      BLI_assert(id_old == fd->new_idmap_uid.lookup_default(id->session_uid, nullptr));
       oldnewmap_lib_insert(fd, bhead->old, id_old, bhead->code);
     }
     return true;
@@ -3563,7 +3622,7 @@ static bool read_libblock_undo_restore(
                id->name,
                id->session_uid);
 
-    read_libblock_undo_restore_identical(fd, main, id, id_old, bhead, id_tag);
+    read_libblock_undo_restore_identical(fd, main, id_old, bhead, id_tag);
 
     *r_id_old = id_old;
     return true;
@@ -3700,10 +3759,26 @@ static BHead *read_libblock(FileData *fd,
    * Use convenient malloc name for debugging and better memory link prints. */
   const void *id_address_old = bhead->old;
   bhead = read_data_into_datamap(fd, bhead, blockname, id_type_index);
-  const bool success = direct_link_id(fd, main, id_tag, id_read_tags, id, id_old);
+  if (fd->cache_storage && do_partial_undo && id_old && !ID_IS_LINKED(id_old) &&
+      BKE_idtype_get_info_from_id(id_old)->foreach_cache &&
+      fd->cache_storage->registered_ids.add(id_old->session_uid))
+  {
+    BKE_idtype_id_foreach_cache(id_old, blo_cache_storage_entry_register, fd->cache_storage);
+  }
+  const DirectLinkIDResult result = direct_link_id(fd, main, id_tag, id_read_tags, id, id_old);
   oldnewmap_clear(fd->datamap);
 
-  if (!success) {
+  if (result == DirectLinkIDResult::DuplicateConsumed) {
+    if (fd->undo_delta) {
+      fd->undo_delta->can_use_delta = false;
+    }
+    if (r_id != nullptr) {
+      *r_id = nullptr;
+    }
+    return bhead;
+  }
+
+  if (result == DirectLinkIDResult::Failed) {
     /* Only happens with corrupt files. Remove the ID from the library mapping,
      * so pointers to it resolve to null instead of the freed ID. */
     const NewAddress *entry = fd->libmap->map.lookup_ptr(id_address_old);
@@ -3727,12 +3802,22 @@ static BHead *read_libblock(FileData *fd,
     }
   }
   else {
+    if (fd->undo_delta) {
+      MemFileUndoDeltaInfo &delta = *fd->undo_delta;
+      delta.reread_ids.append(id_target);
+      delta.any_id_added |= id_old == nullptr;
+      delta.any_id_renamed |= id_old && !STREQ(id_old->name, id->name);
+      delta.any_scene_or_collection_changed |= ELEM(idcode, ID_SCE, ID_GR);
+      delta.any_shapekey_related_changed |= ELEM(idcode, ID_KE, ID_ME, ID_CU_LEGACY, ID_LT);
+      delta.any_nodetree_owner_changed |= idcode == ID_NT || bke::node_tree_from_id(id) != nullptr;
+      delta.any_armature_changed |= idcode == ID_AR;
+    }
     if (do_partial_undo && id_old != nullptr) {
       /* For undo, store contents read into id at id_old. */
       read_libblock_undo_restore_at_old_address(fd, main, id, id_old);
     }
-    if (fd->new_idmap_uid != nullptr) {
-      BKE_main_idmap_insert_id(fd->new_idmap_uid, id_target);
+    if (fd->flags & FD_FLAGS_IS_MEMFILE) {
+      fd->new_idmap_uid.add_new(id_target->session_uid, id_target);
     }
     if (main->id_map != nullptr) {
       BKE_main_idmap_insert_id(main->id_map, id_target);
@@ -3837,6 +3922,9 @@ static BHead *read_global(BlendFileData *bfd, FileData *fd, BHead *bhead)
 
   MEM_delete(fg);
 
+  if (fd->undo_delta) {
+    fd->undo_delta->can_use_delta &= BHEADN_FROM_BHEAD(bhead)->is_memchunk_identical;
+  }
   fd->globalf = bfd->globalf;
   fd->fileflags = bfd->fileflags;
 
@@ -4078,62 +4166,458 @@ static int lib_link_cb(LibraryIDLinkCallbackData *cb_data)
   return IDWALK_RET_NOP;
 }
 
+static bool undo_modifier_params_equal(const ModifierData &a, const ModifierData &b)
+{
+  /* The stack comparison checks the common header. Compare only the concrete payload here.
+   * Padding differences may conservatively trigger geometry evaluation. */
+  const auto payload_equal = [&](const size_t end) {
+    return memcmp(reinterpret_cast<const char *>(&a) + sizeof(ModifierData),
+                  reinterpret_cast<const char *>(&b) + sizeof(ModifierData),
+                  end - sizeof(ModifierData)) == 0;
+  };
+
+  switch (a.type) {
+    case eModifierType_Bevel: {
+      const auto &bevel_a = reinterpret_cast<const BevelModifierData &>(a);
+      const auto &bevel_b = reinterpret_cast<const BevelModifierData &>(b);
+      /* The default profile is allocated even for a superellipse. Only custom bevels use it. */
+      return bevel_a.profile_type != MOD_BEVEL_PROFILE_CUSTOM &&
+             payload_equal(offsetof(BevelModifierData, custom_profile)) &&
+             memcmp(bevel_a.edge_weight_name,
+                    bevel_b.edge_weight_name,
+                    sizeof(bevel_a.edge_weight_name)) == 0 &&
+             memcmp(bevel_a.vertex_weight_name,
+                    bevel_b.vertex_weight_name,
+                    sizeof(bevel_a.vertex_weight_name)) == 0;
+    }
+    case eModifierType_CorrectiveSmooth: {
+      const auto &smooth_a = reinterpret_cast<const CorrectiveSmoothModifierData &>(a);
+      const auto &smooth_b = reinterpret_cast<const CorrectiveSmoothModifierData &>(b);
+      return !smooth_a.bind_coords && !smooth_b.bind_coords &&
+             payload_equal(offsetof(CorrectiveSmoothModifierData, delta_cache));
+    }
+    case eModifierType_Decimate:
+      return payload_equal(offsetof(DecimateModifierData, face_count));
+    case eModifierType_Mirror:
+      return !reinterpret_cast<const MirrorModifierData &>(a).mirror_ob &&
+             !reinterpret_cast<const MirrorModifierData &>(b).mirror_ob &&
+             payload_equal(sizeof(MirrorModifierData));
+    case eModifierType_Screw:
+      return !reinterpret_cast<const ScrewModifierData &>(a).ob_axis &&
+             !reinterpret_cast<const ScrewModifierData &>(b).ob_axis &&
+             payload_equal(sizeof(ScrewModifierData));
+    case eModifierType_SimpleDeform:
+      return !reinterpret_cast<const SimpleDeformModifierData &>(a).origin &&
+             !reinterpret_cast<const SimpleDeformModifierData &>(b).origin &&
+             payload_equal(sizeof(SimpleDeformModifierData));
+    case eModifierType_Subsurf:
+      return !(reinterpret_cast<const SubsurfModifierData &>(a).flags &
+               eSubsurfModifierFlag_UseAdaptiveSubdivision) &&
+             payload_equal(sizeof(SubsurfModifierData));
+    case eModifierType_EdgeSplit:
+      return payload_equal(sizeof(EdgeSplitModifierData));
+    case eModifierType_LaplacianSmooth:
+      return payload_equal(sizeof(LaplacianSmoothModifierData));
+    case eModifierType_Remesh:
+      return payload_equal(sizeof(RemeshModifierData));
+    case eModifierType_Skin:
+      return payload_equal(sizeof(SkinModifierData));
+    case eModifierType_Smooth:
+      return payload_equal(sizeof(SmoothModifierData));
+    case eModifierType_Solidify:
+      return payload_equal(sizeof(SolidifyModifierData));
+    case eModifierType_Triangulate:
+      return payload_equal(sizeof(TriangulateModifierData));
+    case eModifierType_WeightedNormal:
+      return payload_equal(sizeof(WeightedNormalModifierData));
+    case eModifierType_Weld:
+      return payload_equal(sizeof(WeldModifierData));
+    case eModifierType_Wireframe:
+      return payload_equal(sizeof(WireframeModifierData));
+    default:
+      return false;
+  }
+}
+
+static bool undo_object_modifiers_match(const Object &a,
+                                        const Object &b,
+                                        bool &r_modifiers_data_changed)
+{
+  const ModifierData *md_a = static_cast<const ModifierData *>(a.modifiers.first);
+  const ModifierData *md_b = static_cast<const ModifierData *>(b.modifiers.first);
+  for (; md_a && md_b; md_a = md_a->next, md_b = md_b->next) {
+    if (md_a->type != md_b->type || !STREQ(md_a->name, md_b->name) ||
+        md_a->mode != md_b->mode || md_a->flag != md_b->flag)
+    {
+      return false;
+    }
+
+    /* None of these modifiers have time dependencies. Mirror, Screw and Simple Deform
+     * build relations from their ID links alone. The remaining types have no relation callback.
+     * The caller must also require matching ID links before accepting the stack. */
+    switch (md_a->type) {
+      case eModifierType_Bevel:
+      case eModifierType_CorrectiveSmooth:
+      case eModifierType_Decimate:
+      case eModifierType_EdgeSplit:
+      case eModifierType_LaplacianSmooth:
+      case eModifierType_Mirror:
+      case eModifierType_Remesh:
+      case eModifierType_Screw:
+      case eModifierType_SimpleDeform:
+      case eModifierType_Skin:
+      case eModifierType_Smooth:
+      case eModifierType_Solidify:
+      case eModifierType_Subsurf:
+      case eModifierType_Triangulate:
+      case eModifierType_WeightedNormal:
+      case eModifierType_Weld:
+      case eModifierType_Wireframe:
+        break;
+      default:
+        return false;
+    }
+    r_modifiers_data_changed |= md_a->persistent_uid != md_b->persistent_uid ||
+                                !undo_modifier_params_equal(*md_a, *md_b);
+  }
+  return md_a == nullptr && md_b == nullptr;
+}
+
+static bool undo_object_topology_matches(const Object &a,
+                                         const Object &b,
+                                         bool &r_modifiers_data_changed)
+{
+  if (a.type != b.type || a.type == OB_ARMATURE || a.data != b.data || a.parent != b.parent ||
+      a.partype != b.partype || !STREQ(a.parsubstr, b.parsubstr) || a.par1 != b.par1 ||
+      a.par2 != b.par2 || a.par3 != b.par3 || a.track != b.track || a.trackflag != b.trackflag ||
+      a.upflag != b.upflag || a.instance_collection != b.instance_collection ||
+      a.visibility_flag != b.visibility_flag ||
+      a.duplicator_visibility_flag != b.duplicator_visibility_flag || a.transflag != b.transflag ||
+      a.mode != OB_MODE_OBJECT || b.mode != OB_MODE_OBJECT || a.totcol != b.totcol ||
+      ((a.flag ^ b.flag) & ~OB_SELECT) != 0 || a.adt || b.adt || !a.greasepencil_modifiers.is_empty() ||
+      !b.greasepencil_modifiers.is_empty() || !a.constraints.is_empty() ||
+      !b.constraints.is_empty() || !a.particlesystem.is_empty() || !b.particlesystem.is_empty() ||
+      !a.shader_fx.is_empty() || !b.shader_fx.is_empty() || a.pose || b.pose || a.pd || b.pd ||
+      a.soft || b.soft || a.rigidbody_object || b.rigidbody_object || a.rigidbody_constraint ||
+      b.rigidbody_constraint || a.light_linking || b.light_linking)
+  {
+    return false;
+  }
+  if (bool(a.mat) != bool(b.mat) || bool(a.matbits) != bool(b.matbits)) {
+    return false;
+  }
+  for (int i = 0; i < a.totcol; i++) {
+    if ((a.mat && a.mat[i] != b.mat[i]) || (a.matbits && a.matbits[i] != b.matbits[i])) {
+      return false;
+    }
+  }
+  return undo_object_modifiers_match(a, b, r_modifiers_data_changed);
+}
+
+static bool undo_mesh_topology_matches(const Mesh &a, const Mesh &b)
+{
+  /* The geometry relation builder handles animation and shape keys before its type switch.
+   * Mesh-specific geometry data does not add relations. Keep all references stable as well. */
+  if (a.adt || b.adt || a.key || b.key || a.texcomesh != b.texcomesh || a.totcol != b.totcol ||
+      bool(a.mat) != bool(b.mat) || a.runtime->edit_mesh || b.runtime->edit_mesh)
+  {
+    return false;
+  }
+  for (int i = 0; a.mat && i < a.totcol; i++) {
+    if (a.mat[i] != b.mat[i]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+struct UndoIDLink {
+  ID *target;
+  LibraryForeachIDCallbackFlag flags;
+
+  bool operator==(const UndoIDLink &) const = default;
+};
+
+static int undo_record_id_link(LibraryIDLinkCallbackData *data)
+{
+  auto &links = *static_cast<Vector<UndoIDLink> *>(data->user_data);
+  links.append({*data->id_pointer, data->cb_flag});
+  return IDWALK_RET_NOP;
+}
+
+static void undo_finish_delta(FileData *fd, Main *bmain)
+{
+  MemFileUndoDeltaInfo &delta = *fd->undo_delta;
+  /* The remaining old IDs are either removed IDs or the old contents of re-read IDs. */
+  delta.any_id_removed = false;
+  ID *old_id;
+  FOREACH_MAIN_ID_BEGIN (fd->old_bmain, old_id) {
+    if (fd->new_idmap_uid.lookup_default(old_id->session_uid, nullptr) == nullptr) {
+      delta.any_id_removed = true;
+      break;
+    }
+  }
+  FOREACH_MAIN_ID_END;
+
+  delta.can_use_delta = delta.can_use_delta && bmain->libraries.is_empty() &&
+                        !delta.any_id_added && !delta.any_id_removed && !delta.any_id_renamed &&
+                        !delta.any_scene_or_collection_changed;
+  if (!delta.can_use_delta) {
+    return;
+  }
+
+  Map<ID *, int> user_counts;
+  Set<ID *> ensure_real_users;
+  Set<ID *> objects_with_changed_modifiers;
+  bool relations_changed = false;
+
+  /* Inspect old content before lib_link_all releases the orig_id association. */
+  for (ID *id : delta.reread_ids) {
+    ID *old = id->orig_id;
+    if (!old || id->override_library || old->override_library ||
+        (id->flag & ID_FLAG_EMBEDDED_DATA) || bke::node_tree_from_id(id) ||
+        bke::node_tree_from_id(old) || !IDP_EqualsProperties(old->properties, id->properties) ||
+        !IDP_EqualsProperties(old->system_properties, id->system_properties))
+    {
+      delta.can_use_delta = false;
+      return;
+    }
+    bool topology_matches = false;
+    switch (GS(id->name)) {
+      case ID_OB: {
+        bool modifiers_data_changed = false;
+        topology_matches = undo_object_topology_matches(*id_cast<Object *>(id),
+                                                        *id_cast<Object *>(old),
+                                                        modifiers_data_changed);
+        if (modifiers_data_changed) {
+          objects_with_changed_modifiers.add(id);
+        }
+        break;
+      }
+      case ID_ME:
+        topology_matches = undo_mesh_topology_matches(*id_cast<Mesh *>(id), *id_cast<Mesh *>(old));
+        break;
+      case ID_CA: {
+        const Camera &camera = *id_cast<Camera *>(id);
+        const Camera &old_camera = *id_cast<Camera *>(old);
+        topology_matches = !camera.adt && !old_camera.adt && camera.type == old_camera.type &&
+                           camera.dof.focus_object == old_camera.dof.focus_object &&
+                           STREQ(camera.dof.focus_subtarget, old_camera.dof.focus_subtarget);
+        break;
+      }
+      case ID_LA: {
+        const Light &light = *id_cast<Light *>(id);
+        const Light &old_light = *id_cast<Light *>(old);
+        topology_matches = !light.adt && !old_light.adt && light.type == old_light.type;
+        break;
+      }
+      default:
+        break;
+    }
+    if (!topology_matches) {
+      delta.can_use_delta = false;
+      return;
+    }
+    Vector<UndoIDLink> old_links, new_links;
+    const LibraryForeachIDFlag flags = IDWALK_READONLY | IDWALK_INCLUDE_UI;
+    BKE_library_foreach_ID_link(nullptr, old, undo_record_id_link, &old_links, flags);
+    BKE_library_foreach_ID_link(nullptr, id, undo_record_id_link, &new_links, flags);
+    if (old_links.as_span() == new_links.as_span()) {
+      continue;
+    }
+    if (GS(id->name) == ID_ME ||
+        (GS(id->name) == ID_OB && !id_cast<Object *>(id)->modifiers.is_empty()))
+    {
+      delta.can_use_delta = false;
+      return;
+    }
+    relations_changed = true;
+
+    Set<ID *> old_user_one, new_user_one;
+    for (const UndoIDLink &link : old_links) {
+      if (!link.target) {
+        continue;
+      }
+      if (link.flags & IDWALK_CB_USER) {
+        user_counts.lookup_or_add_default(link.target)--;
+      }
+      if (link.flags & IDWALK_CB_USER_ONE) {
+        old_user_one.add(link.target);
+      }
+    }
+    for (const UndoIDLink &link : new_links) {
+      if (!link.target) {
+        continue;
+      }
+      if (link.flags & IDWALK_CB_USER) {
+        user_counts.lookup_or_add_default(link.target)++;
+      }
+      if (link.flags & IDWALK_CB_USER_ONE) {
+        new_user_one.add(link.target);
+      }
+    }
+    for (ID *target : old_user_one) {
+      if (!new_user_one.contains(target)) {
+        delta.can_use_delta = false;
+        return;
+      }
+    }
+    for (ID *target : new_user_one) {
+      if (!old_user_one.contains(target)) {
+        ensure_real_users.add(target);
+      }
+    }
+  }
+
+  /* Validate all targets before changing any counts. Old content can refer to its own
+   * temporary address after the in-place swap. */
+  for (const auto item : user_counts.items()) {
+    ID *target = item.key;
+    if (fd->new_idmap_uid.lookup_default(target->session_uid, nullptr) != target) {
+      delta.can_use_delta = false;
+      return;
+    }
+    const ID *before = target->orig_id ? target->orig_id : target;
+    const int real_users = before->us - ID_FAKE_USERS(before) - ID_EXTRA_REAL_USERS(before);
+    if (real_users + item.value < 0) {
+      delta.can_use_delta = false;
+      return;
+    }
+  }
+  for (ID *target : ensure_real_users) {
+    if (fd->new_idmap_uid.lookup_default(target->session_uid, nullptr) != target) {
+      delta.can_use_delta = false;
+      return;
+    }
+  }
+
+  for (ID *id : delta.reread_ids) {
+    id->us = id->orig_id->us - ID_FAKE_USERS(id->orig_id) + ID_FAKE_USERS(id);
+    id->tag |= id->orig_id->tag & (ID_TAG_EXTRAUSER | ID_TAG_EXTRAUSER_SET);
+    if (GS(id->name) == ID_ME) {
+      id->recalc |= ID_RECALC_GEOMETRY | ID_RECALC_SYNC_TO_EVAL;
+    }
+    else if (GS(id->name) == ID_OB && !id_cast<Object *>(id)->modifiers.is_empty()) {
+      id->recalc |= ID_RECALC_TRANSFORM | ID_RECALC_SYNC_TO_EVAL;
+      if (objects_with_changed_modifiers.contains(id)) {
+        id->recalc |= ID_RECALC_GEOMETRY;
+      }
+    }
+  }
+  for (const auto item : user_counts.items()) {
+    for (int i = 0; i < item.value; i++) {
+      id_us_plus_no_lib(item.key);
+    }
+    for (int i = 0; i > item.value; i--) {
+      id_us_min(item.key);
+    }
+  }
+  for (ID *target : ensure_real_users) {
+    id_us_ensure_real(target);
+  }
+  delta.need_depsgraph_relations_update = relations_changed;
+}
+
 static void lib_link_all(FileData *fd, Main *bmain)
 {
   BlendLibReader reader = {fd, bmain};
 
-  ID *id;
-  FOREACH_MAIN_ID_BEGIN (bmain, id) {
-    const IDTypeInfo *id_type = BKE_idtype_get_info_from_id(id);
+  bool link_objects = true;
+  bool link_meshes = true;
+  if (fd->undo_delta && fd->undo_delta->can_use_delta && bmain->libraries.is_empty() &&
+      fd->old_bmain->libraries.is_empty())
+  {
+    /* Local objects and meshes without a re-read entry were reused in place. Neither
+     * type has an undo-preserve callback, so a wholly reused list needs no lib-link work.
+     * This holds even if topology validation later requires the full restore path. */
+    link_objects = false;
+    link_meshes = false;
+    for (const ID *id : fd->undo_delta->reread_ids) {
+      link_objects |= GS(id->name) == ID_OB;
+      link_meshes |= GS(id->name) == ID_ME;
+    }
+  }
 
-    if ((id->tag & (ID_TAG_UNDO_OLD_ID_REUSED_UNCHANGED | ID_TAG_UNDO_OLD_ID_REUSED_NOUNDO)) != 0)
+  ID *id;
+  ListBaseT<ID> *lb;
+  FOREACH_MAIN_LISTBASE_BEGIN (bmain, lb) {
+    if (lb->is_empty() || (!link_objects && lb == which_libbase(bmain, ID_OB)) ||
+        (!link_meshes && lb == which_libbase(bmain, ID_ME)))
     {
-      BLI_assert(fd->flags & FD_FLAGS_IS_MEMFILE);
-      /* This ID has been re-used from 'old' bmain. Since it was therefore unchanged across
-       * current undo step, and old IDs re-use their old memory address, we do not need to liblink
-       * it at all. */
-      BLI_assert(!BLO_readfile_id_runtime_tags(*id).needs_linking);
+      continue;
+    }
+    const IDTypeInfo *id_type = BKE_idtype_get_info_from_id(static_cast<const ID *>(lb->first));
+    FOREACH_MAIN_LISTBASE_ID_BEGIN (lb, id) {
+      if ((id->tag & (ID_TAG_UNDO_OLD_ID_REUSED_UNCHANGED | ID_TAG_UNDO_OLD_ID_REUSED_NOUNDO)) != 0)
+      {
+        BLI_assert(fd->flags & FD_FLAGS_IS_MEMFILE);
+        /* This ID has been re-used from 'old' bmain. Since it was therefore unchanged across
+         * current undo step, and old IDs re-use their old memory address, we do not need to liblink
+         * it at all. */
+        BLI_assert(!BLO_readfile_id_runtime_tags(*id).needs_linking);
+
+        /* Some data that should be persistent, like the 3DCursor or the tool settings, are
+         * stored in IDs affected by undo, like Scene. So this requires some specific handling. */
+        /* NOTE: even though the ID may have been detected as unchanged, the 'undo_preserve' may have
+         * to actually change some of its ID pointers, it's e.g. the case with Scene's tool-settings
+         * Brush/Palette pointers. This is the case where both new and old ID may be the same. */
+        if (id_type->blend_read_undo_preserve != nullptr) {
+          BLI_assert(fd->flags & FD_FLAGS_IS_MEMFILE);
+          id_type->blend_read_undo_preserve(&reader, id, id->orig_id ? id->orig_id : id);
+        }
+        continue;
+      }
+
+      if (BLO_readfile_id_runtime_tags(*id).needs_linking) {
+        /* Not all original pointer values can be considered as valid.
+         * Handling of DNA deprecated data should never be needed in undo case. */
+        const LibraryForeachIDFlag flag = IDWALK_NO_ORIG_POINTERS_ACCESS | IDWALK_INCLUDE_UI |
+                                          ((fd->flags & FD_FLAGS_IS_MEMFILE) ?
+                                               IDWALK_NOP :
+                                               IDWALK_DO_DEPRECATED_POINTERS);
+        BKE_library_foreach_ID_link(bmain, id, lib_link_cb, &reader, flag);
+
+        after_liblink_id_process(&reader, id);
+
+        BLO_readfile_id_runtime_tags_for_write(*id).needs_linking = false;
+      }
 
       /* Some data that should be persistent, like the 3DCursor or the tool settings, are
        * stored in IDs affected by undo, like Scene. So this requires some specific handling. */
-      /* NOTE: even though the ID may have been detected as unchanged, the 'undo_preserve' may have
-       * to actually change some of its ID pointers, it's e.g. the case with Scene's tool-settings
-       * Brush/Palette pointers. This is the case where both new and old ID may be the same. */
-      if (id_type->blend_read_undo_preserve != nullptr) {
+      if (id_type->blend_read_undo_preserve != nullptr && id->orig_id != nullptr) {
         BLI_assert(fd->flags & FD_FLAGS_IS_MEMFILE);
-        id_type->blend_read_undo_preserve(&reader, id, id->orig_id ? id->orig_id : id);
+        id_type->blend_read_undo_preserve(&reader, id, id->orig_id);
       }
-      continue;
     }
+    FOREACH_MAIN_LISTBASE_ID_END;
+  }
+  FOREACH_MAIN_LISTBASE_END;
 
-    if (BLO_readfile_id_runtime_tags(*id).needs_linking) {
-      /* Not all original pointer values can be considered as valid.
-       * Handling of DNA deprecated data should never be needed in undo case. */
-      const LibraryForeachIDFlag flag = IDWALK_NO_ORIG_POINTERS_ACCESS | IDWALK_INCLUDE_UI |
-                                        ((fd->flags & FD_FLAGS_IS_MEMFILE) ?
-                                             IDWALK_NOP :
-                                             IDWALK_DO_DEPRECATED_POINTERS);
-      BKE_library_foreach_ID_link(bmain, id, lib_link_cb, &reader, flag);
-
-      after_liblink_id_process(&reader, id);
-
-      BLO_readfile_id_runtime_tags_for_write(*id).needs_linking = false;
-    }
-
-    /* Some data that should be persistent, like the 3DCursor or the tool settings, are
-     * stored in IDs affected by undo, like Scene. So this requires some specific handling. */
-    if (id_type->blend_read_undo_preserve != nullptr && id->orig_id != nullptr) {
-      BLI_assert(fd->flags & FD_FLAGS_IS_MEMFILE);
-      id_type->blend_read_undo_preserve(&reader, id, id->orig_id);
+  if (fd->undo_delta) {
+    undo_finish_delta(fd, bmain);
+    if (!fd->undo_delta->can_use_delta && fd->undo_preserved_users) {
+      FOREACH_MAIN_ID_BEGIN (bmain, id) {
+        if (id->tag & ID_TAG_UNDO_OLD_ID_REUSED_UNCHANGED) {
+          id->tag &= ~(ID_TAG_EXTRAUSER | ID_TAG_EXTRAUSER_SET);
+          id->us = ID_FAKE_USERS(id);
+        }
+      }
+      FOREACH_MAIN_ID_END;
     }
   }
-  FOREACH_MAIN_ID_END;
 
   /* Cleanup `ID.orig_id`, this is now reserved for depsgraph/copy-on-eval usage only. */
-  FOREACH_MAIN_ID_BEGIN (bmain, id) {
-    id->orig_id = nullptr;
+  if (fd->undo_delta && fd->undo_delta->can_use_delta) {
+    for (ID *reread : fd->undo_delta->reread_ids) {
+      reread->orig_id = nullptr;
+    }
   }
-  FOREACH_MAIN_ID_END;
+  else {
+    FOREACH_MAIN_ID_BEGIN (bmain, id) {
+      id->orig_id = nullptr;
+    }
+    FOREACH_MAIN_ID_END;
+  }
 
 #ifndef NDEBUG
   /* Double check we do not have any 'need link' tag remaining, this should never be the case once
@@ -4331,10 +4815,10 @@ static int read_undo_remap_noundo_data_cb(LibraryIDLinkCallbackData *cb_data)
     return IDWALK_RET_NOP;
   }
 
-  IDNameLib_Map *new_idmap_uid = static_cast<IDNameLib_Map *>(cb_data->user_data);
+  const auto &new_idmap_uid = *static_cast<const Map<uint, ID *> *>(cb_data->user_data);
   ID **id_pointer = cb_data->id_pointer;
   if (*id_pointer != nullptr) {
-    *id_pointer = BKE_main_idmap_lookup_uid(new_idmap_uid, (*id_pointer)->session_uid);
+    *id_pointer = new_idmap_uid.lookup_default((*id_pointer)->session_uid, nullptr);
   }
 
   return IDWALK_RET_NOP;
@@ -4350,19 +4834,13 @@ static int read_undo_remap_noundo_data_cb(LibraryIDLinkCallbackData *cb_data)
 static void read_undo_remap_noundo_data(FileData *fd)
 {
   Main *new_bmain = fd->bmain;
-  ID *id_iter;
-  FOREACH_MAIN_ID_BEGIN (new_bmain, id_iter) {
-    if (ID_IS_LINKED(id_iter)) {
+  for (ID *id : fd->reused_noundo_ids) {
+    if (ID_IS_LINKED(id)) {
       continue;
     }
-    if ((id_iter->tag & ID_TAG_UNDO_OLD_ID_REUSED_NOUNDO) == 0) {
-      continue;
-    }
-
     BKE_library_foreach_ID_link(
-        new_bmain, id_iter, read_undo_remap_noundo_data_cb, fd->new_idmap_uid, IDWALK_INCLUDE_UI);
+        new_bmain, id, read_undo_remap_noundo_data_cb, &fd->new_idmap_uid, IDWALK_INCLUDE_UI);
   }
-  FOREACH_MAIN_ID_END;
 }
 
 /**
@@ -4401,6 +4879,14 @@ BlendFileData *blo_read_file_internal(FileData *fd, const char *filepath)
   }
 
   bfd = MEM_new<BlendFileData>(__func__);
+  if (is_undo) {
+    fd->undo_delta = &bfd->undo_delta;
+    fd->undo_delta->can_use_delta = !(fd->skip_flags &
+                                      (BLO_READ_SKIP_UNDO_OLD_MAIN | BLO_READ_SKIP_DATA)) &&
+                                    !fd->old_bmain->undo_editor_mode_active &&
+                                    fd->old_bmain->libraries.is_empty() &&
+                                    fd->old_bmain->split_mains->size() == 1;
+  }
 
   bfd->main = BKE_main_new();
   bfd->main->versionfile = fd->fileversion;
@@ -4456,13 +4942,43 @@ BlendFileData *blo_read_file_internal(FileData *fd, const char *filepath)
   if (is_undo) {
     /* This idmap will store UIDs of all IDs ending up in the new main, whether they are newly
      * read, or re-used from the old main. */
-    fd->new_idmap_uid = BKE_main_idmap_create(fd->bmain, false, nullptr, MAIN_IDMAP_TYPE_UID);
+    fd->new_idmap_uid.reserve(fd->old_idmap_uid.size());
 
     /* Copy all 'no undo' local data from old to new bmain. */
     read_undo_reuse_noundo_local_ids(fd);
   }
 
+  BHead pending_bhead{};
+  if (sizeof(void *) == 8 && is_undo &&
+      !(fd->skip_flags & (BLO_READ_SKIP_UNDO_OLD_MAIN | BLO_READ_SKIP_DATA)) &&
+      !(fd->flags & FD_FLAGS_SWITCH_ENDIAN) &&
+      fd->blender_header.bhead_type() == BHeadType::LargeBHead8)
+  {
+    fd->undo_pending_bhead = &pending_bhead;
+  }
+  BLI_SCOPED_DEFER([&]() { fd->undo_pending_bhead = nullptr; });
+
   while (bhead) {
+    if (bhead == fd->undo_pending_bhead) {
+      do {
+        const bool advanced = BLO_memfile_advance_identical_id_run(fd->file,
+                                                                   fd->undo_pending_bytes);
+        if (!advanced) {
+          blo_readfile_invalidate(fd, bfd->main, "Invalid undo memfile cursor");
+          return bfd;
+        }
+        read_libblock_undo_restore_identical(fd, bfd->main, fd->undo_pending_id, bhead, 0);
+        if (bfd->main->id_map != nullptr) {
+          BKE_main_idmap_insert_id(bfd->main->id_map, fd->undo_pending_id);
+        }
+        fd->undo_pending_id = nullptr;
+      } while (undo_peek_reusable_id(fd));
+
+      BHeadN *next = get_bhead(fd);
+      bhead = next ? &next->bhead : nullptr;
+      continue;
+    }
+
     /* If not-null after the `switch`, the BHead is an ID one and needs to be read. */
     Main *bmain_to_read_into = nullptr;
     bool placeholder_set_indirect_extern = false;
@@ -4576,6 +5092,8 @@ BlendFileData *blo_read_file_internal(FileData *fd, const char *filepath)
     }
   }
 
+  fd->undo_pending_bhead = nullptr;
+
   if (is_undo) {
     /* Move remaining libraries containing 'no undo' IDs from old to new Main. */
     read_undo_libraries_preserve_never_undo_libraries(fd);
@@ -4677,9 +5195,15 @@ BlendFileData *blo_read_file_internal(FileData *fd, const char *filepath)
       return bfd;
     }
 
-    after_liblink_merged_bmain_process(bfd->main, fd->reports);
+    if (bfd->undo_delta.can_use_delta) {
+      std::swap(bfd->main->name_map, fd->old_bmain->name_map);
+      std::swap(bfd->main->name_map_global, fd->old_bmain->name_map_global);
+    }
+    else {
+      after_liblink_merged_bmain_process(bfd->main, fd->reports);
+    }
 
-    if (is_undo) {
+    if (is_undo && !bfd->undo_delta.can_use_delta) {
       /* Ensure ID usages of reused 'no undo' IDs remain valid. */
       /* Although noundo data was reused as-is from the old main, it may have ID pointers to data
        * that has been removed, or that have a new address. */
@@ -4768,11 +5292,19 @@ BlendFileData *blo_read_file_internal(FileData *fd, const char *filepath)
     /* After all data has been read and versioned, uses ID_TAG_NEW. Theoretically this should
      * not be calculated in the undo case, but it is currently needed even on undo to recalculate
      * a cache. */
-    bke::node_tree_update_all_new(*bfd->main);
+    if (!bfd->undo_delta.can_use_delta) {
+      bke::node_tree_update_all_new(*bfd->main);
+      BKE_main_id_tag_all(bfd->main, ID_TAG_NEW, false);
+    }
+    else {
+      for (ID *id : bfd->undo_delta.reread_ids) {
+        id->tag &= ~ID_TAG_NEW;
+      }
+    }
 
-    placeholders_ensure_valid(bfd->main);
-
-    BKE_main_id_tag_all(bfd->main, ID_TAG_NEW, false);
+    if (!bfd->main->libraries.is_empty()) {
+      placeholders_ensure_valid(bfd->main);
+    }
 
     /* Must happen before applying liboverrides, as this process may fully invalidate e.g. view
      * layer pointers in case a Scene is a liboverride. */
@@ -4814,7 +5346,9 @@ BlendFileData *blo_read_file_internal(FileData *fd, const char *filepath)
 
     BKE_layer_collection_resync_allow(*bfd->main);
 
-    BKE_collections_after_lib_link(bfd->main);
+    if (!bfd->undo_delta.can_use_delta) {
+      BKE_collections_after_lib_link(bfd->main);
+    }
 
     /* Make all relative paths, relative to the open blend file. */
     fix_relpaths_library(fd->relabase, bfd->main);
@@ -6408,7 +6942,7 @@ ID *BLO_read_get_new_id_address(BlendLibReader *reader,
 
 ID *BLO_read_get_new_id_address_from_session_uid(BlendLibReader *reader, const uint session_uid)
 {
-  return BKE_main_idmap_lookup_uid(reader->fd->new_idmap_uid, session_uid);
+  return reader->fd->new_idmap_uid.lookup_default(session_uid, nullptr);
 }
 
 int BLO_read_fileversion_get(BlendDataReader *reader)

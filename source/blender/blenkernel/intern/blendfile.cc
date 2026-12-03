@@ -19,6 +19,7 @@
 
 #include "DNA_brush_types.h"
 #include "DNA_scene_types.h"
+#include "DNA_object_types.h"
 #include "DNA_screen_types.h"
 #include "DNA_space_types.h"
 #include "DNA_windowmanager_types.h"
@@ -46,6 +47,7 @@
 #include "BKE_blendfile.hh"
 #include "BKE_bpath.hh"
 #include "BKE_colorband.hh"
+#include "BKE_collection.hh"
 #include "BKE_context.hh"
 #include "BKE_global.hh"
 #include "BKE_idtype.hh"
@@ -1048,6 +1050,7 @@ static void setup_app_data(bContext *C,
 
   /* Always use the Scene and ViewLayer pointers from new file, if possible. */
   ViewLayer *cur_view_layer = bfd->cur_view_layer;
+  Scene *prev_scene = CTX_data_scene(C);
   Scene *curscene = bfd->curscene;
 
   wmWindow *win = nullptr;
@@ -1150,6 +1153,10 @@ static void setup_app_data(bContext *C,
       BKE_screen_gizmo_tag_refresh(curscreen);
     }
   }
+  const bool use_undo_delta = mode == LOAD_UNDO && bfd->undo_delta.can_use_delta &&
+                              curscene == prev_scene;
+  bfd->main->undo_need_depsgraph_relations_update =
+      !use_undo_delta || bfd->undo_delta.need_depsgraph_relations_update;
   CTX_data_scene_set(C, curscene);
 
   BLI_assert(BKE_main_namemap_validate(*bfd->main));
@@ -1205,7 +1212,14 @@ static void setup_app_data(bContext *C,
   /* Always clear readfile runtime data, keeping this beyond the readfile scope can have unexpected
    * side-effects, especially on next readfile call when considering IDs from the old Main
    * data-base, see e.g. #157387. */
-  BLO_readfile_id_runtime_data_free_all(*bmain);
+  if (use_undo_delta) {
+    for (ID *id : bfd->undo_delta.reread_ids) {
+      BLO_readfile_id_runtime_data_free(*id);
+    }
+  }
+  else {
+    BLO_readfile_id_runtime_data_free_all(*bmain);
+  }
 
   bmain->recovered = false;
 
@@ -1245,7 +1259,28 @@ static void setup_app_data(bContext *C,
   IMB_colormanagement_working_space_check(bmain, mode == LOAD_UNDO, reuse_editable_assets);
   IMB_colormanagement_check_file_config(bmain);
 
-  BKE_scene_set_background(bmain, curscene);
+  if (use_undo_delta) {
+    for (ID *id : bfd->undo_delta.reread_ids) {
+      if (GS(id->name) != ID_OB) {
+        continue;
+      }
+      Object *object = id_cast<Object *>(id);
+      object->flag &= ~OB_SELECT;
+      for (ViewLayer &view_layer : curscene->view_layers) {
+        BKE_view_layer_synced_ensure(*bmain, curscene, &view_layer);
+        if (Base *base = BKE_view_layer_base_find(&view_layer, object)) {
+          BKE_base_eval_flags(base);
+          BKE_scene_object_base_flag_sync_from_base(base);
+        }
+      }
+    }
+  }
+  else {
+    if (bfd->undo_delta.can_use_delta) {
+      BKE_collections_after_lib_link(bmain);
+    }
+    BKE_scene_set_background(bmain, curscene);
+  }
 
   if (mode != LOAD_UNDO) {
     /* TODO(@sergey): Can this be also move above? */
@@ -1254,7 +1289,18 @@ static void setup_app_data(bContext *C,
 
   /* Both undo and regular file loading can perform some fairly complex ID manipulation, simpler
    * and safer to fully redo reference-counting. This is a relatively cheap process anyway. */
-  BKE_main_id_refcount_recompute(bmain, false);
+  if (!use_undo_delta) {
+    if (bfd->undo_delta.can_use_delta) {
+      ID *id;
+      FOREACH_MAIN_ID_BEGIN (bmain, id) {
+        if (id->tag & (ID_TAG_UNDO_OLD_ID_REUSED_UNCHANGED | ID_TAG_UNDO_OLD_ID_REREAD_IN_PLACE)) {
+          id->tag &= ~(ID_TAG_EXTRAUSER | ID_TAG_EXTRAUSER_SET);
+        }
+      }
+      FOREACH_MAIN_ID_END;
+    }
+    BKE_main_id_refcount_recompute(bmain, false);
+  }
 
   BLI_assert(BKE_main_namemap_validate(*bmain));
 

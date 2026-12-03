@@ -341,6 +341,10 @@ struct Main : NonCopyable, NonMovable {
    * Set when reading a file from undo with incomplete preview, to trigger restart of preview jobs.
    */
   bool need_preview_render_restart = false;
+  /** Editor modes present when leaving the previous state for memfile undo. */
+  bool undo_editor_mode_active = false;
+  /** Consumed when reattaching the previous Main's dependency graphs. */
+  bool undo_need_depsgraph_relations_update = true;
 
   /**
    * The blend-file thumbnail. If set, it will show as image preview of the blend-file in the

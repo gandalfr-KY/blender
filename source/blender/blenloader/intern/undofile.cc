@@ -25,6 +25,7 @@
 #include "BLI_implicit_sharing.hh"
 #include "BLI_listbase.h"
 
+#include "BLO_core_bhead.hh"
 #include "BLO_readfile.hh"
 #include "BLO_undofile.hh"
 
@@ -190,6 +191,9 @@ Main *BLO_memfile_main_get(MemFile *memfile, Main *bmain, Scene **r_scene)
 }
 
 struct MemFileReader : UndoReader {
+  MemFileChunk *peek_end_chunk;
+  size_t peek_offset;
+  size_t peek_bytes;
   size_t position;
   size_t chunk_start;
   MemFileChunk *chunk;
@@ -234,6 +238,7 @@ static off64_t undo_seek(FileReader *reader, off64_t offset, int whence)
     undo->chunk_start = previous_chunk_start;
     return -1;
   }
+  undo->peek_bytes = 0;
   undo->position = target;
   reader->offset = offset;
   return offset;
@@ -248,6 +253,7 @@ static int64_t undo_read(FileReader *reader, void *buffer, size_t size)
   size_t chunkoffset, readsize, totread;
 
   undo->memchunk_identical = true;
+  undo->peek_bytes = 0;
 
   if (size == 0) {
     return 0;
@@ -315,6 +321,88 @@ static int64_t undo_read(FileReader *reader, void *buffer, size_t size)
   }
 
   return 0;
+}
+
+bool BLO_memfile_try_peek_identical_id_run(FileReader *reader,
+                                           uint *r_uid,
+                                           BHead *r_first_bhead,
+                                           size_t *r_run_bytes)
+{
+  if (reader->seek != undo_seek) {
+    return false;
+  }
+  auto *undo = static_cast<MemFileReader *>(reinterpret_cast<UndoReader *>(reader));
+  undo->peek_bytes = 0;
+  if (undo->position != size_t(reader->offset) || !undo->chunk) {
+    return false;
+  }
+
+  MemFileChunk *first = undo->chunk;
+  if (undo->position - undo->chunk_start == first->size) {
+    first = static_cast<MemFileChunk *>(first->next);
+  }
+  else if (undo->position != undo->chunk_start) {
+    return false;
+  }
+  if (!first || first->size < sizeof(LargeBHead8) ||
+      first->id_session_uid == MAIN_ID_SESSION_UID_UNSET)
+  {
+    return false;
+  }
+
+  const uint uid = first->id_session_uid;
+  const auto *prev = static_cast<const MemFileChunk *>(first->prev);
+  if (prev && prev->id_session_uid == uid) {
+    return false;
+  }
+
+  size_t bytes = 0;
+  MemFileChunk *chunk = first;
+  do {
+    if (!(undo->undo_direction == STEP_REDO ? chunk->is_identical : chunk->is_identical_future)) {
+      return false;
+    }
+    bytes += chunk->size;
+    chunk = static_cast<MemFileChunk *>(chunk->next);
+  } while (chunk && chunk->id_session_uid == uid);
+  /* An ID run must be followed by at least the end-of-file block. */
+  if (!chunk) {
+    return false;
+  }
+
+  LargeBHead8 header;
+  memcpy(&header, first->buf, sizeof(header));
+  r_first_bhead->code = header.code;
+  r_first_bhead->SDNAnr = header.SDNAnr;
+  r_first_bhead->old = reinterpret_cast<const void *>(uintptr_t(header.old));
+  r_first_bhead->len = header.len;
+  r_first_bhead->nr = header.nr;
+  *r_uid = uid;
+  *r_run_bytes = bytes;
+  undo->peek_end_chunk = chunk;
+  undo->peek_offset = undo->position;
+  undo->peek_bytes = bytes;
+  return true;
+}
+
+bool BLO_memfile_advance_identical_id_run(FileReader *reader, const size_t run_bytes)
+{
+  if (reader->seek != undo_seek) {
+    return false;
+  }
+  auto *undo = static_cast<MemFileReader *>(reinterpret_cast<UndoReader *>(reader));
+  if (!undo->peek_bytes || run_bytes != undo->peek_bytes ||
+      size_t(reader->offset) != undo->peek_offset)
+  {
+    return false;
+  }
+  undo->chunk = undo->peek_end_chunk;
+  undo->chunk_start = undo->position = undo->peek_offset + run_bytes;
+  undo->payload_chunk = undo->chunk;
+  undo->payload_chunk_start = undo->chunk_start;
+  reader->offset = off64_t(undo->position);
+  undo->peek_bytes = 0;
+  return true;
 }
 
 bool BLO_memfile_skip_and_check_identical(FileReader *reader, size_t len, bool *r_is_identical)

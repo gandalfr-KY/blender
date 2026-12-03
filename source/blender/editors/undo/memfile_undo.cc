@@ -168,7 +168,9 @@ static void memfile_undosys_step_decode(
 
   if (use_old_bmain_data) {
     /* Restore previous depsgraphs into current bmain. */
-    BKE_scene_undo_depsgraphs_restore(bmain, depsgraphs);
+    BKE_scene_undo_depsgraphs_restore(
+        bmain, depsgraphs, bmain->undo_need_depsgraph_relations_update);
+    bmain->undo_need_depsgraph_relations_update = true;
 
     /* We need to inform depsgraph about re-used old IDs that would be using newly read
      * data-blocks, at least evaluated copies need to be updated... */

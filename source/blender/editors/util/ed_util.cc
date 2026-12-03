@@ -253,8 +253,14 @@ void ED_editors_exit(Main *bmain, bool do_undo_system)
    * don't handle modes either (doing so isn't always practical).
    *
    * To reproduce the problem where stale data is used, see: #84920. */
+  bmain->undo_editor_mode_active = false;
   for (Object &ob : bmain->objects) {
-    if (object::editmode_free_ex(bmain, &ob)) {
+    const bool has_edit_data = (ob.mode & OB_MODE_EDIT) || BKE_object_is_in_editmode(&ob);
+    bmain->undo_editor_mode_active |= ob.mode != OB_MODE_OBJECT || has_edit_data;
+    if ((do_undo_system || has_edit_data ||
+         ELEM(ob.type, OB_CURVES, OB_GREASE_PENCIL, OB_POINTCLOUD)) &&
+        object::editmode_free_ex(bmain, &ob))
+    {
       if (do_undo_system == false) {
         DEG_id_tag_update(&ob.id, ID_RECALC_TRANSFORM | ID_RECALC_GEOMETRY);
       }

@@ -31,6 +31,7 @@
 namespace blender {
 
 struct BlendFileData;
+struct MemFileUndoDeltaInfo;
 struct BlendfileLinkAppendContext;
 struct BlendFileReadParams;
 struct BlendFileReadReport;
@@ -84,6 +85,13 @@ struct FileData {
   ListBaseT<BHeadN> bhead_list = {};
   enum eFileDataFlag flags = eFileDataFlag(0);
   bool is_eof = false;
+  /* Deferred ID header used while the top-level undo reader consumes a previous ID. */
+  BHead *undo_pending_bhead = nullptr;
+  ID *undo_pending_id = nullptr;
+  size_t undo_pending_bytes = 0;
+  MemFileUndoDeltaInfo *undo_delta = nullptr;
+  bool undo_preserved_users = false;
+  Vector<ID *> reused_noundo_ids;
   BlenderHeader blender_header = {};
 
   FileReader *file = nullptr;
@@ -189,7 +197,7 @@ struct FileData {
   /**
    * IDMap using UID's as keys of all the old IDs in the old bmain. Used during undo to find a
    * matching old data when reading a new ID. */
-  IDNameLib_Map *old_idmap_uid = nullptr;
+  Map<uint, ID *> old_idmap_uid;
   /**
    * IDMap using uids as keys of the IDs read (or moved) in the new main(s).
    *
@@ -199,7 +207,7 @@ struct FileData {
    *
    * Also used to find current valid pointers (or none) of these 'no undo' IDs existing in
    * read memfile. */
-  IDNameLib_Map *new_idmap_uid = nullptr;
+  Map<uint, ID *> new_idmap_uid;
 
   BlendFileReadReport *reports = nullptr;
 

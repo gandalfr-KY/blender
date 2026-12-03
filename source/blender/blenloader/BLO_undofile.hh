@@ -17,6 +17,7 @@
 
 namespace blender {
 
+struct BHead;
 struct Main;
 struct Scene;
 struct WriteData;
@@ -115,6 +116,17 @@ void BLO_memfile_clear_future(MemFile *memfile);
 /* Utilities. */
 
 Main *BLO_memfile_main_get(MemFile *memfile, Main *bmain, Scene **r_scene);
+
+/**
+ * Peek at an unchanged run without changing the logical position.
+ * The caller must have verified the native, large BHead format.
+ */
+bool BLO_memfile_try_peek_identical_id_run(FileReader *reader,
+                                           uint *r_uid,
+                                           BHead *r_first_bhead,
+                                           size_t *r_run_bytes);
+/** Commit the last successful peek at the current position. */
+bool BLO_memfile_advance_identical_id_run(FileReader *reader, size_t run_bytes);
 
 /** Advance a MemFileReader without copying bytes, reporting payload chunk identity. */
 bool BLO_memfile_skip_and_check_identical(FileReader *reader, size_t len, bool *r_is_identical);

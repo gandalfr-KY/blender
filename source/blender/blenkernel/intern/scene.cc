@@ -3657,7 +3657,9 @@ GHash *BKE_scene_undo_depsgraphs_extract(Main *bmain)
   return depsgraph_extract;
 }
 
-void BKE_scene_undo_depsgraphs_restore(Main *bmain, GHash *depsgraph_extract)
+void BKE_scene_undo_depsgraphs_restore(Main *bmain,
+                                       GHash *depsgraph_extract,
+                                       bool need_relations_update)
 {
   for (Scene &scene : bmain->scenes) {
     for (ViewLayer &view_layer : scene.view_layers) {
@@ -3680,7 +3682,9 @@ void BKE_scene_undo_depsgraphs_restore(Main *bmain, GHash *depsgraph_extract)
 
       DEG_graph_replace_owners(depsgraph, bmain, &scene, &view_layer);
 
-      DEG_graph_tag_relations_update(depsgraph);
+      if (need_relations_update) {
+        DEG_graph_tag_relations_update(depsgraph);
+      }
 
       *depsgraph_scene_ptr = depsgraph;
       *depsgraph_extract_ptr = nullptr;
